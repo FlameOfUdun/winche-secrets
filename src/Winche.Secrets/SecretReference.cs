@@ -111,4 +111,14 @@ public sealed class WincheSecretsOptions
 {
     /// <summary>How long a value read through a reference is kept before it's read again (default 5 minutes; zero: every time).</summary>
     public TimeSpan CacheFor { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// What names of secrets Winche keeps in a source start with (<see cref="SecretStore.SetInSourceAsync"/>): default
+    /// <c>winche/</c>; a host serving several projects gives each its own (<c>winche/&lt;project&gt;/</c>). A key may be
+    /// allowed to write under it only.
+    /// </summary>
+    public string ManagedPrefix { get; set; } = "winche/";
+
+    /// <summary>How long what a source's key may do (<see cref="SecretStore.AccessAsync"/>) is remembered.</summary>
+    public TimeSpan AccessCheckFor { get; set; } = TimeSpan.FromMinutes(5);
 }

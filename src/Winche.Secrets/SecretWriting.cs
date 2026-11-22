@@ -1,0 +1,117 @@
+using System.Collections.Concurrent;
+
+namespace Winche.Secrets;
+
+/// <summary>What the credentials a source would use may do there: read, write (create and update) and delete.</summary>
+/// <param name="Missing">What's missing, in the source's terms (IAM actions), for the console to say.</param>
+/// <param name="Problem">Why the source couldn't be asked (a key it doesn't know, no region, unreachable), or null.</param>
+public sealed record SecretSourceAccess(bool Read, bool Write, bool Delete, IReadOnlyList<string> Missing, string? Problem = null)
+{
+    public static readonly SecretSourceAccess None = new(false, false, false, []);
+}
+
+/// <summary>
+/// A source Winche can also keep secrets in (AWS Secrets Manager, Parameter Store): it writes a value under a name,
+/// deletes it, and says what its credentials may do without changing anything.
+/// </summary>
+public interface ISecretWriter
+{
+    /// <summary>
+    /// What the credentials may do under <paramref name="prefix"/>, found without changing anything (asking for what
+    /// isn't there: "not found" means allowed, "access denied" means not).
+    /// </summary>
+    Task<SecretSourceAccess> AccessAsync(string prefix, SecretSourceContext context, CancellationToken ct);
+
+    /// <summary>Writes <paramref name="value"/> as <paramref name="name"/> (made, or a new version): the locator to read it by.</summary>
+    Task<string> WriteAsync(string name, string value, SecretSourceContext context, CancellationToken ct);
+
+    /// <summary>Deletes what <paramref name="locator"/> names (gone already: fine).</summary>
+    Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct);
+}
+
+public sealed partial class SecretStore
+{
+    private readonly ConcurrentDictionary<string, (SecretSourceAccess Access, DateTimeOffset Until)> _access = new();
+
+    /// <summary>The name a secret is kept under in a source: <see cref="WincheSecretsOptions.ManagedPrefix"/> and its name.</summary>
+    public string ManagedName(string name) => _options.ManagedPrefix + name;
+
+    /// <summary>
+    /// What a project may do in <paramref name="sourceName"/> with the credentials it would use (its own key, else the
+    /// app's where <paramref name="allowAppCredentials"/>): nothing when the source can't be used. Remembered for
+    /// <see cref="WincheSecretsOptions.AccessCheckFor"/>; <paramref name="fresh"/> asks again.
+    /// </summary>
+    public async Task<SecretSourceAccess> AccessAsync(string sourceName, bool allowAppCredentials, bool fresh = false, CancellationToken ct = default)
+    {
+        if (!Available || !_sources.TryGetValue(sourceName, out var source)) return SecretSourceAccess.None;
+        var viaApp = await source.UsesAppCredentialsAsync(Context, ct);
+        if (viaApp && !allowAppCredentials) return SecretSourceAccess.None;
+        var keyName = source.Key?.SecretName;
+        var stored = keyName is null ? null : await GetStoredAsync(keyName, ct);
+        var cacheKey = $"{sourceName}|{viaApp}|{stored?.GetHashCode()}";
+        if (!fresh && _access.TryGetValue(cacheKey, out var held) && held.Until > _time.GetUtcNow()) return held.Access;
+        SecretSourceAccess access;
+        try
+        {
+            access = source is ISecretWriter writer ? await writer.AccessAsync(_options.ManagedPrefix, Context, ct)
+                : new SecretSourceAccess(true, false, false, []);   // a source that only reads
+        }
+        catch (SecretReferenceException e) { access = SecretSourceAccess.None with { Problem = e.Message }; }   // no region, a key AWS doesn't know, unreachable
+        _access[cacheKey] = (access, _time.GetUtcNow() + _options.AccessCheckFor);
+        return access;
+    }
+
+    /// <summary>
+    /// Keeps <paramref name="value"/> in <paramref name="sourceName"/> (under <see cref="ManagedName"/>), and
+    /// <paramref name="name"/> becomes a reference to it, managed by Winche: replacing writes a new version there,
+    /// removing deletes it there. Only the reference is kept here, never the value.
+    /// </summary>
+    public async Task SetInSourceAsync(string name, string sourceName, string value, string? by, bool allowAppCredentials, CancellationToken ct = default)
+    {
+        if (!Available) throw new InvalidOperationException(_db is null ? NoDatabase : "Secrets need a master key: set WincheConfigOptions.MasterKey (Winche.Core).");
+        if (name.StartsWith(SourcePrefix, StringComparison.Ordinal))
+            throw new SecretReferenceException("invalid-argument", "A source's own credentials are kept here as a value.");
+        if (string.IsNullOrEmpty(value)) throw new ArgumentException("A secret can't be empty.", nameof(value));
+        if (!_sources.TryGetValue(sourceName, out var source) || source is not ISecretWriter writer)
+            throw new SecretReferenceException("invalid-argument", $"Winche can't keep secrets in '{sourceName}' here.");
+        var viaApp = await source.UsesAppCredentialsAsync(Context, ct);
+        if (viaApp && !allowAppCredentials)
+            throw new SecretReferenceException("permission-denied", $"Keeping secrets in {source.Title} with this server's own credentials is for its admins: set the project's own key first.");
+        var before = await ManagedAsync(name, ct);
+        string locator;
+        try { locator = await writer.WriteAsync(ManagedName(name), value, Context, ct); }
+        catch (SecretReferenceException e) when (e.Code == "permission-denied") { ForgetAccess(); throw; }
+        await SaveReferenceAsync(name, new SecretReference(sourceName, locator), viaApp, managed: true, by, ct);
+        if (before is not null && before.ToString() != new SecretReference(sourceName, locator).ToString()) await ForgetInSourceAsync(before, ct);
+    }
+
+    /// <summary>Moves a value kept here into <paramref name="sourceName"/> (<see cref="SetInSourceAsync"/>); the encrypted copy here goes.</summary>
+    public async Task MoveToSourceAsync(string name, string sourceName, string? by, bool allowAppCredentials, CancellationToken ct = default)
+    {
+        var value = await GetStoredAsync(name, ct)
+            ?? throw new SecretReferenceException("failed-precondition", $"'{name}' isn't a value kept here: nothing to move.");
+        await SetInSourceAsync(name, sourceName, value, by, allowAppCredentials, ct);
+    }
+
+    /// <summary>The reference of a secret Winche keeps in its source, or null.</summary>
+    private async Task<SecretReference?> ManagedAsync(string name, CancellationToken ct) =>
+        await InfoAsync(name, ct) is { Managed: true, Reference: { } r } ? r : null;
+
+    private async Task DeleteInSourceAsync(SecretReference reference, CancellationToken ct)
+    {
+        if (!_sources.TryGetValue(reference.Source, out var source) || source is not ISecretWriter writer)
+            throw new SecretReferenceException("failed-precondition", $"'{reference}' is kept in a source this app can't delete from.");
+        try { await writer.DeleteAsync(reference.Locator, Context, ct); }
+        catch (SecretReferenceException e) when (e.Code == "permission-denied") { ForgetAccess(); throw; }
+    }
+
+    /// <summary>A copy Winche kept in a source and no longer uses: deleted there if it can be (it's no longer read either way).</summary>
+    private async Task ForgetInSourceAsync(SecretReference? reference, CancellationToken ct)
+    {
+        if (reference is null) return;
+        try { await DeleteInSourceAsync(reference, ct); }
+        catch (SecretReferenceException) { }
+    }
+
+    private void ForgetAccess() => _access.Clear();
+}

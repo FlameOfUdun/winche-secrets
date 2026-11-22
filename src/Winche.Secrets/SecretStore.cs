@@ -14,6 +14,9 @@ public sealed record SecretInfo(string Name, DateTimeOffset SetAt, string? SetBy
 {
     /// <summary>A reference read with the app's own credentials (allowed when it was set).</summary>
     public bool ViaAppCredentials { get; init; }
+
+    /// <summary>Kept in its source by Winche (<see cref="SecretStore.SetInSourceAsync"/>): replacing writes there, removing deletes there.</summary>
+    public bool Managed { get; init; }
 }
 
 /// <summary>Where the secrets stand after a master key change: re-encrypted now, already current, readable by no key.</summary>
@@ -29,7 +32,7 @@ public sealed record SecretTestResult(bool Ok, string? Problem, string? Code = n
 /// <see cref="ISecretSource"/> when it's needed and kept for <see cref="WincheSecretsOptions.CacheFor"/>.
 /// <see cref="GetAsync"/> returns the value either way; the console sets, replaces and removes, never reads back.
 /// </summary>
-public sealed class SecretStore
+public sealed partial class SecretStore
 {
     /// <summary>Names a source's own credentials are kept under (<c>secrets.source.aws</c>): always values, never references.</summary>
     public const string SourcePrefix = "secrets.source.";
@@ -88,11 +91,12 @@ public sealed class SecretStore
     /// <summary>Keeps <paramref name="value"/> under <paramref name="name"/>, encrypted (replacing a reference there).</summary>
     public async Task SetAsync(string name, string value, string? by, CancellationToken ct = default)
     {
+        var before = await ManagedAsync(name, ct);
         var key = _key ?? throw new InvalidOperationException(_db is null ? NoDatabase : "Secrets need a master key: set WincheConfigOptions.MasterKey (Winche.Core; 32+ characters, from configuration).");
         if (string.IsNullOrEmpty(value)) throw new ArgumentException("A secret can't be empty.", nameof(value));
         await using var cmd = Db.CreateCommand("""
             INSERT INTO winche_secrets (name, ciphertext, reference, app_credentials, set_at, set_by) VALUES (@name, @c, NULL, false, now(), @by)
-            ON CONFLICT (name) DO UPDATE SET ciphertext = excluded.ciphertext, reference = NULL, app_credentials = false,
+            ON CONFLICT (name) DO UPDATE SET ciphertext = excluded.ciphertext, reference = NULL, app_credentials = false, managed = false,
               set_at = excluded.set_at, set_by = excluded.set_by
             """);
         cmd.Parameters.AddWithValue("name", name);
@@ -100,6 +104,7 @@ public sealed class SecretStore
         cmd.Parameters.AddWithValue("by", (object?)by ?? DBNull.Value);
         await cmd.ExecuteNonQueryAsync(ct);
         Forget(name);
+        await ForgetInSourceAsync(before, ct);   // kept here now: the copy Winche kept in AWS goes
     }
 
     /// <summary>
@@ -114,14 +119,22 @@ public sealed class SecretStore
         if (name.StartsWith(SourcePrefix, StringComparison.Ordinal))
             throw new SecretReferenceException("invalid-argument", "A source's own credentials are kept here as a value, not read from elsewhere.");
         var viaApp = await CheckAsync(reference, allowAppCredentials, ct);
+        var before = await ManagedAsync(name, ct);
+        await SaveReferenceAsync(name, reference, viaApp, managed: false, by, ct);
+        if (before is not null && before.ToString() != reference.ToString()) await ForgetInSourceAsync(before, ct);
+    }
+
+    private async Task SaveReferenceAsync(string name, SecretReference reference, bool viaApp, bool managed, string? by, CancellationToken ct)
+    {
         await using var cmd = Db.CreateCommand("""
-            INSERT INTO winche_secrets (name, ciphertext, reference, app_credentials, set_at, set_by) VALUES (@name, NULL, @r, @app, now(), @by)
+            INSERT INTO winche_secrets (name, ciphertext, reference, app_credentials, managed, set_at, set_by) VALUES (@name, NULL, @r, @app, @managed, now(), @by)
             ON CONFLICT (name) DO UPDATE SET ciphertext = NULL, reference = excluded.reference, app_credentials = excluded.app_credentials,
-              set_at = excluded.set_at, set_by = excluded.set_by
+              managed = excluded.managed, set_at = excluded.set_at, set_by = excluded.set_by
             """);
         cmd.Parameters.AddWithValue("name", name);
         cmd.Parameters.AddWithValue("r", reference.ToString());
         cmd.Parameters.AddWithValue("app", viaApp);
+        cmd.Parameters.AddWithValue("managed", managed);
         cmd.Parameters.AddWithValue("by", (object?)by ?? DBNull.Value);
         await cmd.ExecuteNonQueryAsync(ct);
         Forget(name);
@@ -301,13 +314,13 @@ public sealed class SecretStore
 
     private static SecretInfo InfoFrom(NpgsqlDataReader r, int at) => new(
         r.GetString(at), new DateTimeOffset(r.GetDateTime(at + 1), TimeSpan.Zero), r.IsDBNull(at + 2) ? null : r.GetString(at + 2),
-        r.IsDBNull(at + 3) ? null : SecretReference.Parse(r.GetString(at + 3), out _)) { ViaAppCredentials = r.GetBoolean(at + 4) };
+        r.IsDBNull(at + 3) ? null : SecretReference.Parse(r.GetString(at + 3), out _)) { ViaAppCredentials = r.GetBoolean(at + 4), Managed = r.GetBoolean(at + 5) };
 
     /// <summary>The secrets whose names start with <paramref name="prefix"/> (when, by whom, where from; never values), by name.</summary>
     public async Task<IReadOnlyList<SecretInfo>> ListAsync(string prefix, CancellationToken ct = default)
     {
         if (_db is null) return [];
-        await using var cmd = Db.CreateCommand("SELECT name, set_at, set_by, reference, app_credentials FROM winche_secrets WHERE starts_with(name, @prefix) ORDER BY name COLLATE \"C\"");
+        await using var cmd = Db.CreateCommand("SELECT name, set_at, set_by, reference, app_credentials, managed FROM winche_secrets WHERE starts_with(name, @prefix) ORDER BY name COLLATE \"C\"");
         cmd.Parameters.AddWithValue("prefix", prefix);
         var list = new List<SecretInfo>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -318,15 +331,23 @@ public sealed class SecretStore
     public async Task<SecretInfo?> InfoAsync(string name, CancellationToken ct = default)
     {
         if (_db is null) return null;
-        await using var cmd = Db.CreateCommand("SELECT name, set_at, set_by, reference, app_credentials FROM winche_secrets WHERE name = @name");
+        await using var cmd = Db.CreateCommand("SELECT name, set_at, set_by, reference, app_credentials, managed FROM winche_secrets WHERE name = @name");
         cmd.Parameters.AddWithValue("name", name);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         return await reader.ReadAsync(ct) ? InfoFrom(reader, 0) : null;
     }
 
-    public async Task<bool> DeleteAsync(string name, CancellationToken ct = default)
+    /// <summary>
+    /// Removes <paramref name="name"/>. One Winche kept in its source (<see cref="SecretInfo.Managed"/>) is deleted
+    /// there first (AWS Secrets Manager keeps it 7 days, recoverable); a source refusing stops the removal, unless
+    /// <paramref name="keepInSource"/> leaves it there.
+    /// </summary>
+    public async Task<bool> DeleteAsync(string name, CancellationToken ct = default) => await DeleteAsync(name, keepInSource: false, ct);
+
+    public async Task<bool> DeleteAsync(string name, bool keepInSource, CancellationToken ct = default)
     {
         if (_db is null) return false;
+        if (!keepInSource && await ManagedAsync(name, ct) is { } kept) await DeleteInSourceAsync(kept, ct);
         await using var cmd = Db.CreateCommand("DELETE FROM winche_secrets WHERE name = @name");
         cmd.Parameters.AddWithValue("name", name);
         Forget(name);

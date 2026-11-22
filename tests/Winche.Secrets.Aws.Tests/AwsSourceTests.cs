@@ -95,4 +95,65 @@ public class AwsSourceTests(AwsFixture aws) : IClassFixture<AwsFixture>
         await secrets.SetAsync(AwsProjectKey.SecretName, "not json", "admin@x");
         Assert.Contains("accessKeyId", (await secrets.TestAsync("p.one")).Problem);
     }
+
+    [Fact]
+    public async Task Winche_keeps_a_secret_in_aws_replaces_it_there_and_deletes_it_there()
+    {
+        var secrets = await Start();
+        // LocalStack checks no permissions: every right is there.
+        Assert.Equal(new SecretSourceAccess(true, true, true, []), await secrets.AccessAsync("aws-sm", allowAppCredentials: true) with { Missing = [] });
+        Assert.True((await secrets.AccessAsync("aws-ssm", allowAppCredentials: true)).Write);
+        Assert.Equal(SecretSourceAccess.None, await secrets.AccessAsync("aws-sm", allowAppCredentials: false));   // the app's credentials, not allowed
+        Assert.Empty((await Sm().ListSecretsAsync(new ListSecretsRequest())).SecretList.Where(x => x.Name.Contains("access-check")));   // the check made nothing
+
+        // Secrets Manager: written there; only the reference is kept here.
+        await secrets.SetInSourceAsync("functions.secret.MAIL", "aws-sm", "m-1", "admin@x", allowAppCredentials: true);
+        var info = (await secrets.InfoAsync("functions.secret.MAIL"))!;
+        Assert.True(info.Managed);
+        Assert.StartsWith("arn:aws:secretsmanager:", info.Reference!.Locator);
+        Assert.Equal("m-1", (await Sm().GetSecretValueAsync(new GetSecretValueRequest { SecretId = secrets.ManagedName("functions.secret.MAIL") })).SecretString);
+        Assert.Equal("m-1", await secrets.GetAsync("functions.secret.MAIL"));
+        // Replaced: a new version there.
+        await secrets.SetInSourceAsync("functions.secret.MAIL", "aws-sm", "m-2", "admin@x", allowAppCredentials: true);
+        Assert.Equal("m-2", (await Sm().GetSecretValueAsync(new GetSecretValueRequest { SecretId = secrets.ManagedName("functions.secret.MAIL") })).SecretString);
+        // Removed: deleted there too (recoverable for a week).
+        Assert.True(await secrets.DeleteAsync("functions.secret.MAIL"));
+        await Assert.ThrowsAnyAsync<Amazon.Runtime.AmazonServiceException>(() => Sm().GetSecretValueAsync(new GetSecretValueRequest { SecretId = secrets.ManagedName("functions.secret.MAIL") }));
+
+        // Parameter Store, by moving a value kept here: the copy here goes.
+        await secrets.SetAsync("functions.secret.TOKEN", "t-1", "admin@x");
+        await secrets.MoveToSourceAsync("functions.secret.TOKEN", "aws-ssm", "admin@x", allowAppCredentials: true);
+        var moved = (await secrets.InfoAsync("functions.secret.TOKEN"))!;
+        Assert.Equal(("aws-ssm", "/" + secrets.ManagedName("functions.secret.TOKEN"), true), (moved.Reference!.Source, moved.Reference.Locator, moved.Managed));
+        Assert.Equal("t-1", (await Ssm().GetParameterAsync(new GetParameterRequest { Name = moved.Reference.Locator, WithDecryption = true })).Parameter.Value);
+        // Set back to a value here: the parameter Winche kept goes.
+        await secrets.SetAsync("functions.secret.TOKEN", "t-2", "admin@x");
+        Assert.False((await secrets.InfoAsync("functions.secret.TOKEN"))!.Managed);
+        await Assert.ThrowsAnyAsync<Amazon.Runtime.AmazonServiceException>(() => Ssm().GetParameterAsync(new GetParameterRequest { Name = moved.Reference.Locator }));
+        // Only values kept here move; a reference set by hand is never deleted in AWS.
+        await Assert.ThrowsAsync<SecretReferenceException>(() => secrets.MoveToSourceAsync("functions.secret.NONE", "aws-sm", null, true));
+        await Ssm().PutParameterAsync(new PutParameterRequest { Name = "/theirs/key", Value = "k", Type = ParameterType.SecureString });
+        await secrets.SetReferenceAsync("functions.secret.THEIRS", SecretReference.Parse("aws-ssm:/theirs/key"), "admin@x", allowAppCredentials: true);
+        await secrets.DeleteAsync("functions.secret.THEIRS");
+        Assert.Equal("k", (await Ssm().GetParameterAsync(new GetParameterRequest { Name = "/theirs/key", WithDecryption = true })).Parameter.Value);
+    }
+
+    [Theory]
+    [InlineData("AccessDeniedException", System.Net.HttpStatusCode.BadRequest, false)]
+    [InlineData("AccessDenied", System.Net.HttpStatusCode.Forbidden, false)]
+    [InlineData("ResourceNotFoundException", System.Net.HttpStatusCode.BadRequest, true)]
+    [InlineData("ParameterNotFound", System.Net.HttpStatusCode.BadRequest, true)]
+    [InlineData("ValidationException", System.Net.HttpStatusCode.BadRequest, true)]
+    [InlineData("InvalidParameterException", System.Net.HttpStatusCode.BadRequest, true)]
+    public async Task What_AWS_answers_a_harmless_call_says_whether_the_key_may(string code, System.Net.HttpStatusCode status, bool allowed) =>
+        Assert.Equal(allowed, await AwsSecretsAccess.AllowedAsync(() => throw new Amazon.Runtime.AmazonServiceException("x") { ErrorCode = code, StatusCode = status }, "AWS"));
+
+    [Theory]
+    [InlineData("UnrecognizedClientException")]
+    [InlineData("InvalidSignatureException")]
+    [InlineData("ExpiredTokenException")]
+    [InlineData("SomethingElse")]
+    public async Task Credentials_AWS_doesnt_know_or_anything_unexpected_are_an_error_never_a_yes(string code) =>
+        await Assert.ThrowsAsync<SecretReferenceException>(() => AwsSecretsAccess.AllowedAsync(
+            () => throw new Amazon.Runtime.AmazonServiceException("x") { ErrorCode = code, StatusCode = System.Net.HttpStatusCode.BadRequest }, "AWS"));
 }

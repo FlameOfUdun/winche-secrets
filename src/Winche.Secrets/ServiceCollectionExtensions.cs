@@ -68,6 +68,10 @@ internal sealed class SecretsStartup(SecretStore secrets, IServiceProvider servi
             ALTER TABLE winche_secrets ADD COLUMN IF NOT EXISTS reference text NULL;
             ALTER TABLE winche_secrets ADD COLUMN IF NOT EXISTS app_credentials boolean NOT NULL DEFAULT false;
         """,
+        // Kept in its source by Winche (written there, removed there).
+        """
+            ALTER TABLE winche_secrets ADD COLUMN IF NOT EXISTS managed boolean NOT NULL DEFAULT false;
+        """,
     ];
 
     public async Task StartAsync(CancellationToken ct)

@@ -53,6 +53,32 @@ the project's key is never read with the app's credentials later, even if the ke
 
 Other sources implement `ISecretSource` and register with `services.AddWincheSecretSource<T>()`.
 
+## Keeping secrets in AWS
+
+Winche can also put a secret in AWS itself, rather than keep it encrypted here: `SetInSourceAsync` writes the value to
+Secrets Manager (`aws-sm`) or Parameter Store (`aws-ssm`, a SecureString) under `ManagedPrefix` and the secret's name
+(`winche/MAIL_KEY`; a host serving several projects gives each its own, `winche/<project>/`), and keeps only the
+reference. Replacing it writes a new version there; removing it deletes it there (Secrets Manager keeps it 7 days,
+recoverable); setting it back to a value here deletes the copy in AWS. `MoveToSourceAsync` moves a value kept here.
+References you set yourself are never written or deleted.
+
+```csharp
+var access = await secrets.AccessAsync("aws-sm", allowAppCredentials: false);   // { Read, Write, Delete, Missing, Problem }
+if (access.Write) await secrets.SetInSourceAsync("functions.secret.MAIL_KEY", "aws-sm", value, by, allowAppCredentials: false);
+```
+
+`AccessAsync` finds what the key may do without changing anything: it asks for what isn't there (AWS checks permission
+first, so "not found" means allowed and "access denied" means not), remembered for `AccessCheckFor` (5 minutes). The
+key needs, on `arn:aws:secretsmanager:<region>:<account>:secret:winche/*`: `secretsmanager:GetSecretValue`,
+`CreateSecret`, `PutSecretValue`, `DeleteSecret`; on `arn:aws:ssm:<region>:<account>:parameter/winche/*`:
+`ssm:GetParameter`, `PutParameter`, `DeleteParameter` (and `kms:Encrypt`/`Decrypt` for the key SecureStrings use).
+`Missing` names those it lacks.
+
+## 2.1.0
+
+- Keeping secrets in AWS (above): `ISecretWriter`, `SetInSourceAsync`, `MoveToSourceAsync`, `AccessAsync`,
+  `SecretInfo.Managed`, `WincheSecretsOptions.ManagedPrefix`. A column is added to `winche_secrets` at start.
+
 ## Changing the master key
 
 Deploy the new one as `MasterKey` and the old one in `PreviousMasterKeys`; on start every value still under the old

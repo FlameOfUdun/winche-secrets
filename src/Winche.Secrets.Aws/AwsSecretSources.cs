@@ -112,6 +112,33 @@ public sealed class AwsSecretsAccess(WincheSecretsAwsOptions options)
         _ => new SecretReferenceException("unavailable", $"{title} couldn't read {locator}: {e.Message}", e),
     };
 
+    /// <summary>AWS refused for want of permission (the key may not do this).</summary>
+    internal static bool Denied(AmazonServiceException e) =>
+        e.ErrorCode is "AccessDeniedException" or "AccessDenied" || e.StatusCode == HttpStatusCode.Forbidden;
+
+    /// <summary>AWS looked and found nothing: the call itself was allowed.</summary>
+    internal static bool NotFound(AmazonServiceException e) =>
+        e.ErrorCode is "ResourceNotFoundException" or "ParameterNotFound" || e.StatusCode == HttpStatusCode.NotFound;
+
+    /// <summary>
+    /// Whether the credentials may make a call, by making it where it changes nothing: on a name that isn't there
+    /// ("not found": allowed), or a name AWS won't take ("invalid": allowed; AWS checks permission first).
+    /// Credentials AWS doesn't know, or AWS unreachable: an error.
+    /// </summary>
+    internal static async Task<bool> AllowedAsync(Func<Task> call, string title)
+    {
+        try { await call(); return true; }   // made after all (a service that checks nothing): allowed
+        catch (AmazonServiceException e) when (e.ErrorCode is "UnrecognizedClientException" or "InvalidSignatureException" or "ExpiredTokenException"
+            or "InvalidClientTokenId" or "SignatureDoesNotMatch" or "IncompleteSignature")
+        {
+            throw new SecretReferenceException("permission-denied", $"{title} doesn't know the key: {e.Message}", e);
+        }
+        catch (AmazonServiceException e) when (Denied(e)) { return false; }
+        catch (AmazonServiceException e) when (NotFound(e) || e.ErrorCode is "InvalidParameterException" or "InvalidRequestException" or "ValidationException"
+            or "ParameterPatternMismatchException") { return true; }
+        catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{title} couldn't be asked: {e.Message}", e); }
+    }
+
     /// <summary>The region of an ARN (arn:aws:service:region:account:…), or null when <paramref name="locator"/> isn't one.</summary>
     internal static string? RegionOf(string locator, string service)
     {
@@ -121,8 +148,10 @@ public sealed class AwsSecretsAccess(WincheSecretsAwsOptions options)
 }
 
 /// <summary><c>aws-sm:</c> a secret in AWS Secrets Manager, by ARN (its region) or name; its current version.</summary>
-public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSource
+public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSource, ISecretWriter
 {
+    /// <summary>Days a secret Winche deletes can still be restored in AWS (Secrets Manager's recovery window).</summary>
+    public const int RecoveryDays = 7;
     public string Name => "aws-sm";
     public string Title => "AWS Secrets Manager";
     public string LocatorHint => "a secret's ARN (arn:aws:secretsmanager:<region>:<account>:secret:<name>) or its name";
@@ -148,11 +177,69 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
         }
         catch (AmazonServiceException e) { throw AwsSecretsAccess.Explain(e, Title, reference.Locator); }
     }
+
+    public async Task<SecretSourceAccess> AccessAsync(string prefix, SecretSourceContext context, CancellationToken ct)
+    {
+        var client = aws.SecretsManager(await aws.ProjectKeyAsync(context, ct), null);
+        var probe = prefix + ".winche-access-check";
+        var read = await AwsSecretsAccess.AllowedAsync(() => client.GetSecretValueAsync(new GetSecretValueRequest { SecretId = probe }, ct), Title);
+        var put = await AwsSecretsAccess.AllowedAsync(() => client.PutSecretValueAsync(new PutSecretValueRequest { SecretId = probe, SecretString = "-" }, ct), Title);
+        // A name Secrets Manager won't take ('!'): refused for its name, or for want of permission, never made. A service
+        // that makes it anyway gets it deleted again at once.
+        var create = await AwsSecretsAccess.AllowedAsync(async () =>
+        {
+            var made = await client.CreateSecretAsync(new CreateSecretRequest { Name = probe + "!", SecretString = "-" }, ct);
+            await client.DeleteSecretAsync(new DeleteSecretRequest { SecretId = made.ARN, ForceDeleteWithoutRecovery = true }, ct);
+        }, Title);
+        var delete = await AwsSecretsAccess.AllowedAsync(() => client.DeleteSecretAsync(new DeleteSecretRequest { SecretId = probe, RecoveryWindowInDays = RecoveryDays }, ct), Title);
+        var missing = new List<string>();
+        if (!read) missing.Add("secretsmanager:GetSecretValue");
+        if (!create) missing.Add("secretsmanager:CreateSecret");
+        if (!put) missing.Add("secretsmanager:PutSecretValue");
+        if (!delete) missing.Add("secretsmanager:DeleteSecret");
+        return new SecretSourceAccess(read, create && put, delete, missing);
+    }
+
+    public async Task<string> WriteAsync(string name, string value, SecretSourceContext context, CancellationToken ct)
+    {
+        var client = aws.SecretsManager(await aws.ProjectKeyAsync(context, ct), null);
+        try
+        {
+            try { return (await client.PutSecretValueAsync(new PutSecretValueRequest { SecretId = name, SecretString = value }, ct)).ARN; }
+            catch (AmazonServiceException e) when (AwsSecretsAccess.NotFound(e))
+            {
+                return (await client.CreateSecretAsync(new CreateSecretRequest
+                {
+                    Name = name, SecretString = value, Description = "Kept by Winche",
+                    Tags = [new Amazon.SecretsManager.Model.Tag { Key = "winche", Value = "managed" }],
+                }, ct)).ARN;
+            }
+        }
+        catch (AmazonServiceException e) when (AwsSecretsAccess.Denied(e))
+        {
+            throw new SecretReferenceException("permission-denied", $"{Title} refused to keep {name}: the key needs secretsmanager:CreateSecret and PutSecretValue there.", e);
+        }
+        catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't keep {name}: {e.Message}", e); }
+    }
+
+    public async Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct)
+    {
+        var client = aws.SecretsManager(await aws.ProjectKeyAsync(context, ct), AwsSecretsAccess.RegionOf(locator, "secretsmanager"));
+        try { await client.DeleteSecretAsync(new DeleteSecretRequest { SecretId = locator, RecoveryWindowInDays = RecoveryDays }, ct); }
+        catch (AmazonServiceException e) when (AwsSecretsAccess.NotFound(e)) { }
+        catch (AmazonServiceException e) when (AwsSecretsAccess.Denied(e))
+        {
+            throw new SecretReferenceException("permission-denied", $"{Title} refused to delete {locator}: the key needs secretsmanager:DeleteSecret there.", e);
+        }
+        catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't delete {locator}: {e.Message}", e); }
+    }
 }
 
 /// <summary><c>aws-ssm:</c> a parameter in AWS Systems Manager Parameter Store, by name or ARN; SecureStrings decrypted.</summary>
-public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSource
+public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSource, ISecretWriter
 {
+    /// <summary>Parameter names start with a slash: <c>/winche/my-project/MAIL_KEY</c>.</summary>
+    private static string Parameter(string name) => name.StartsWith('/') ? name : "/" + name;
     public string Name => "aws-ssm";
     public string Title => "AWS Parameter Store";
     public string LocatorHint => "a parameter's name (/app/key) or ARN (arn:aws:ssm:<region>:<account>:parameter/app/key)";
@@ -177,6 +264,56 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
             return got.Parameter.Value;
         }
         catch (AmazonServiceException e) { throw AwsSecretsAccess.Explain(e, Title, reference.Locator); }
+    }
+
+    public async Task<SecretSourceAccess> AccessAsync(string prefix, SecretSourceContext context, CancellationToken ct)
+    {
+        var client = aws.ParameterStore(await aws.ProjectKeyAsync(context, ct), null);
+        var probe = Parameter(prefix + ".winche-access-check");
+        var read = await AwsSecretsAccess.AllowedAsync(() => client.GetParameterAsync(new GetParameterRequest { Name = probe, WithDecryption = true }, ct), Title);
+        // A name Parameter Store won't take ('!'): refused for its name, or for want of permission, never made.
+        var write = await AwsSecretsAccess.AllowedAsync(async () =>
+        {
+            await client.PutParameterAsync(new PutParameterRequest { Name = probe + "!", Value = "-", Type = ParameterType.SecureString, Overwrite = true }, ct);
+            await client.DeleteParameterAsync(new DeleteParameterRequest { Name = probe + "!" }, ct);
+        }, Title);
+        var delete = await AwsSecretsAccess.AllowedAsync(() => client.DeleteParameterAsync(new DeleteParameterRequest { Name = probe }, ct), Title);
+        var missing = new List<string>();
+        if (!read) missing.Add("ssm:GetParameter");
+        if (!write) missing.Add("ssm:PutParameter");
+        if (!delete) missing.Add("ssm:DeleteParameter");
+        return new SecretSourceAccess(read, write, delete, missing);
+    }
+
+    public async Task<string> WriteAsync(string name, string value, SecretSourceContext context, CancellationToken ct)
+    {
+        var client = aws.ParameterStore(await aws.ProjectKeyAsync(context, ct), null);
+        var parameter = Parameter(name);
+        try
+        {
+            await client.PutParameterAsync(new PutParameterRequest
+            {
+                Name = parameter, Value = value, Type = ParameterType.SecureString, Overwrite = true, Description = "Kept by Winche",
+            }, ct);
+            return parameter;
+        }
+        catch (AmazonServiceException e) when (AwsSecretsAccess.Denied(e))
+        {
+            throw new SecretReferenceException("permission-denied", $"{Title} refused to keep {parameter}: the key needs ssm:PutParameter there.", e);
+        }
+        catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't keep {parameter}: {e.Message}", e); }
+    }
+
+    public async Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct)
+    {
+        var client = aws.ParameterStore(await aws.ProjectKeyAsync(context, ct), AwsSecretsAccess.RegionOf(locator, "ssm"));
+        try { await client.DeleteParameterAsync(new DeleteParameterRequest { Name = locator }, ct); }
+        catch (AmazonServiceException e) when (AwsSecretsAccess.NotFound(e)) { }
+        catch (AmazonServiceException e) when (AwsSecretsAccess.Denied(e))
+        {
+            throw new SecretReferenceException("permission-denied", $"{Title} refused to delete {locator}: the key needs ssm:DeleteParameter there.", e);
+        }
+        catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't delete {locator}: {e.Message}", e); }
     }
 }
 
