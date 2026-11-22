@@ -170,3 +170,39 @@ public class SourceKeyTests
         Assert.Equal("""{"id":"a","secret":"b"}""", key.ToJson(new Dictionary<string, string?> { ["id"] = " a ", ["secret"] = "b", ["region"] = "" }));
     }
 }
+
+/// <summary>A source whose check says writing is allowed but whose writes are refused (what a check can't always see).</summary>
+public sealed class RefusingSource : ISecretSource, ISecretWriter
+{
+    public string Name => "refusing";
+    public string Title => "Refusing Vault";
+    public string LocatorHint => "anything";
+    public string? Problem(string locator) => null;
+    public Task<bool> UsesAppCredentialsAsync(SecretSourceContext context, CancellationToken ct) => Task.FromResult(true);
+    public Task<string> ReadAsync(SecretReference reference, SecretSourceContext context, CancellationToken ct) => Task.FromResult("v");
+    public Task<SecretSourceAccess> AccessAsync(string prefix, SecretSourceContext context, CancellationToken ct) =>
+        Task.FromResult(new SecretSourceAccess(true, true, true, []));
+    public Task<string> WriteAsync(string name, string value, SecretSourceContext context, CancellationToken ct) =>
+        throw new SecretReferenceException("permission-denied", "Refusing Vault refused it.");
+    public Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct) => Task.CompletedTask;
+}
+
+[Collection("postgres")]
+public class RefusedWriteTests(PostgresFixture pg)
+{
+    [Fact]
+    public async Task A_write_the_source_refuses_takes_writing_off_the_offer_until_the_key_changes()
+    {
+        var services = new ServiceCollection().AddLogging();
+        services.AddWincheConfig(o => { o.ConnectionString = pg.NewDatabaseAsync().GetAwaiter().GetResult(); o.MasterKey = "a-master-key-that-is-long-enough-1234"; });
+        services.AddWincheSecretSource<RefusingSource>().AddWincheSecrets();
+        await using var sp = services.BuildServiceProvider();
+        foreach (var h in sp.GetServices<IHostedService>()) await h.StartAsync(default);
+        var store = sp.GetRequiredService<SecretStore>();
+        Assert.True((await store.AccessAsync("refusing", allowAppCredentials: true)).Write);
+        await Assert.ThrowsAsync<SecretReferenceException>(() => store.SetInSourceAsync("x.KEY", "refusing", "v", null, allowAppCredentials: true));
+        var after = await store.AccessAsync("refusing", allowAppCredentials: true, fresh: true);
+        Assert.False(after.Write);   // the check still says yes; the refusal wins
+        Assert.True(after.Read);
+    }
+}

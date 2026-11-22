@@ -33,6 +33,19 @@ public sealed partial class SecretStore
 {
     private readonly ConcurrentDictionary<string, (SecretSourceAccess Access, DateTimeOffset Until)> _access = new();
 
+    /// <summary>
+    /// Keys a real write was refused with (by source and key): their write right is taken as missing, whatever the
+    /// check says, until the key changes — the check can't be sure AWS looks at permission before a name.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, bool> _writeRefused = new();
+
+    /// <summary>What the source's answers are remembered by: the source, whether the app's credentials are used, and the key.</summary>
+    private async Task<string> AccessKeyAsync(ISecretSource source, bool viaApp, CancellationToken ct)
+    {
+        var stored = source.Key?.SecretName is { } keyName ? await GetStoredAsync(keyName, ct) : null;
+        return $"{source.Name}|{viaApp}|{(stored is null ? "" : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(stored))))}";
+    }
+
     /// <summary>The name a secret is kept under in a source: <see cref="WincheSecretsOptions.ManagedPrefix"/> and its name.</summary>
     public string ManagedName(string name) => _options.ManagedPrefix + name;
 
@@ -46,10 +59,8 @@ public sealed partial class SecretStore
         if (!Available || !_sources.TryGetValue(sourceName, out var source)) return SecretSourceAccess.None;
         var viaApp = await source.UsesAppCredentialsAsync(Context, ct);
         if (viaApp && !allowAppCredentials) return SecretSourceAccess.None;
-        var keyName = source.Key?.SecretName;
-        var stored = keyName is null ? null : await GetStoredAsync(keyName, ct);
-        var cacheKey = $"{sourceName}|{viaApp}|{(stored is null ? "" : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(stored))))}";
-        if (!fresh && _access.TryGetValue(cacheKey, out var held) && held.Until > _time.GetUtcNow()) return held.Access;
+        var cacheKey = await AccessKeyAsync(source, viaApp, ct);
+        if (!fresh && _access.TryGetValue(cacheKey, out var held) && held.Until > _time.GetUtcNow()) return Refused(held.Access, cacheKey);
         SecretSourceAccess access;
         try
         {
@@ -58,7 +69,16 @@ public sealed partial class SecretStore
         }
         catch (SecretReferenceException e) { access = SecretSourceAccess.None with { Problem = e.Message }; }   // no region, a key AWS doesn't know, unreachable
         if (access.Problem is null) _access[cacheKey] = (access, _time.GetUtcNow() + _options.AccessCheckFor);   // couldn't ask: ask again next time
-        return access;
+        return Refused(access, cacheKey);
+    }
+
+    private SecretSourceAccess Refused(SecretSourceAccess access, string cacheKey) =>
+        access.Write && _writeRefused.ContainsKey(cacheKey) ? access with { Write = false, Missing = [.. access.Missing, "(a write was refused)"] } : access;
+
+    private async Task NoteWriteRefusedAsync(ISecretSource source, CancellationToken ct)
+    {
+        try { _writeRefused[await AccessKeyAsync(source, await source.UsesAppCredentialsAsync(Context, ct), ct)] = true; }
+        catch (SecretReferenceException) { }
     }
 
     /// <summary>
@@ -80,7 +100,7 @@ public sealed partial class SecretStore
         var before = await ManagedAsync(name, ct);
         string locator;
         try { locator = await writer.WriteAsync(ManagedName(name), value, Context, ct); }
-        catch (SecretReferenceException e) when (e.Code == "permission-denied") { ForgetAccess(); throw; }
+        catch (SecretReferenceException e) when (e.Code == "permission-denied") { ForgetAccess(); await NoteWriteRefusedAsync(source, ct); throw; }
         await SaveReferenceAsync(name, new SecretReference(sourceName, locator), viaApp, managed: true, by, ct);
         if (before is not null && before.ToString() != new SecretReference(sourceName, locator).ToString()) await ForgetInSourceAsync(before, ct);
     }

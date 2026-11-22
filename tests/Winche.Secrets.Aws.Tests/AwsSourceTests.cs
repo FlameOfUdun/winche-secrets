@@ -142,6 +142,17 @@ public class AwsSourceTests(AwsFixture aws) : IClassFixture<AwsFixture>
         await Task.WhenAll(secrets.SetInSourceAsync("functions.secret.RACE", "aws-sm", "r-1", null, true), secrets.SetInSourceAsync("functions.secret.RACE", "aws-sm", "r-2", null, true));
         Assert.Contains(await secrets.GetAsync("functions.secret.RACE"), new[] { "r-1", "r-2" });
 
+        // Removing never deletes what Winche didn't make (a key pointing elsewhere since, a name someone reused): it's left.
+        await secrets.SetInSourceAsync("functions.secret.LEFT", "aws-ssm", "l-1", null, true);
+        var leftName = (await secrets.InfoAsync("functions.secret.LEFT"))!.Reference!.Locator;
+        await Ssm().PutParameterAsync(new PutParameterRequest { Name = leftName, Value = "someone else's", Type = ParameterType.SecureString, Overwrite = true, Description = "Theirs" });
+        Assert.True(await secrets.DeleteAsync("functions.secret.LEFT"));
+        Assert.Equal("someone else's", (await Ssm().GetParameterAsync(new GetParameterRequest { Name = leftName, WithDecryption = true })).Parameter.Value);
+        // One deleted in AWS already (scheduled there): removing it here still works.
+        await secrets.SetInSourceAsync("functions.secret.GONE", "aws-sm", "g-1", null, true);
+        await Sm().DeleteSecretAsync(new DeleteSecretRequest { SecretId = (await secrets.InfoAsync("functions.secret.GONE"))!.Reference!.Locator, RecoveryWindowInDays = 7 });
+        Assert.True(await secrets.DeleteAsync("functions.secret.GONE"));
+
         // A secret or parameter someone made by hand at the name Winche would use is never written over.
         await Sm().CreateSecretAsync(new CreateSecretRequest { Name = secrets.ManagedName("functions.secret.HAND"), SecretString = "theirs" });
         Assert.Equal("failed-precondition", (await Assert.ThrowsAsync<SecretReferenceException>(() =>

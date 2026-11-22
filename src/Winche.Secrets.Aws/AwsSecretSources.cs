@@ -106,8 +106,9 @@ public sealed class AwsSecretsAccess(WincheSecretsAwsOptions options)
     /// <summary>AWS's refusal as a reference error the console can show.</summary>
     internal static SecretReferenceException Explain(AmazonServiceException e, string title, string locator) => e switch
     {
-        _ when e.ErrorCode is "ResourceNotFoundException" or "ParameterNotFound" || e.StatusCode == HttpStatusCode.NotFound =>
-            new SecretReferenceException("not-found", $"{title} has nothing at {locator}.", e),
+        _ when e.ErrorCode is "ResourceNotFoundException" or "ParameterNotFound" || e.StatusCode == HttpStatusCode.NotFound
+            || (e.ErrorCode == "InvalidRequestException" && e.Message.Contains("deletion", StringComparison.OrdinalIgnoreCase)) =>
+            new SecretReferenceException("not-found", $"{title} has nothing at {locator} (or it's being deleted).", e),
         _ when e.ErrorCode is "AccessDeniedException" or "AccessDenied" or "UnrecognizedClientException" or "InvalidSignatureException"
             or "ExpiredTokenException" || e.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized =>
             new SecretReferenceException("permission-denied", $"{title} refused to read {locator}: {e.Message}", e),
@@ -265,11 +266,19 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
     public async Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct)
     {
         var client = aws.SecretsManager(await aws.ProjectKeyAsync(context, ct), AwsSecretsAccess.RegionOf(locator, "secretsmanager"));
-        try { await client.DeleteSecretAsync(new DeleteSecretRequest { SecretId = locator, RecoveryWindowInDays = RecoveryDays }, ct); }
+        try
+        {
+            // Only a secret Winche made, and not one already on its way out.
+            var there = await client.DescribeSecretAsync(new DescribeSecretRequest { SecretId = locator }, ct);
+            if (there.DeletedDate is not null) return;
+            if (there.Tags?.Any(t => t.Key == "winche" && t.Value == "managed") != true) return;   // not Winche's: left there
+            await client.DeleteSecretAsync(new DeleteSecretRequest { SecretId = there.ARN, RecoveryWindowInDays = RecoveryDays }, ct);
+        }
         catch (AmazonServiceException e) when (AwsSecretsAccess.NotFound(e)) { }
+        catch (AmazonServiceException e) when (e.ErrorCode == "InvalidRequestException" && e.Message.Contains("deletion", StringComparison.OrdinalIgnoreCase)) { }
         catch (AmazonServiceException e) when (AwsSecretsAccess.Denied(e))
         {
-            throw new SecretReferenceException("permission-denied", $"{Title} refused to delete {locator}: the key needs secretsmanager:DeleteSecret there.", e);
+            throw new SecretReferenceException("permission-denied", $"{Title} refused to delete {locator}: the key needs secretsmanager:DescribeSecret and DeleteSecret there.", e);
         }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't delete {locator}: {e.Message}", e); }
         catch (AmazonClientException e) { throw new SecretReferenceException("failed-precondition", $"{Title} can't be used: {e.Message}", e); }
@@ -280,6 +289,27 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
 /// <summary><c>aws-ssm:</c> a parameter in AWS Systems Manager Parameter Store, by name or ARN; SecureStrings decrypted.</summary>
 public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSource, ISecretWriter
 {
+    /// <summary>How Winche marks the parameters it made (their description): only those it writes over or deletes.</summary>
+    private const string KeptByWinche = "Kept by Winche";
+
+    /// <summary>A parameter by its exact name (AWS may answer in pages, even an empty first one), or null.</summary>
+    private static async Task<ParameterMetadata?> FindAsync(IAmazonSimpleSystemsManagement client, string name, CancellationToken ct)
+    {
+        string? next = null;
+        do
+        {
+            var page = await client.DescribeParametersAsync(new DescribeParametersRequest
+            {
+                ParameterFilters = [new ParameterStringFilter { Key = "Name", Option = "Equals", Values = [name] }],
+                NextToken = next,
+            }, ct);
+            if (page.Parameters?.FirstOrDefault(p => p.Name == name) is { } found) return found;
+            next = page.NextToken;
+        }
+        while (!string.IsNullOrEmpty(next));
+        return null;
+    }
+
     /// <summary>Parameter names start with a slash: <c>/winche/my-project/MAIL_KEY</c>.</summary>
     private static string Parameter(string name) => name.StartsWith('/') ? name : "/" + name;
     public string Name => "aws-ssm";
@@ -340,27 +370,19 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
         try
         {
             // Only a parameter Winche made (its description says so) is written over: one made by hand is someone else's.
-            // AWS may answer in pages, even an empty first one: read until it's found or there are no more.
-            ParameterMetadata? existing = null;
-            string? next = null;
-            do
-            {
-                var page = await client.DescribeParametersAsync(new DescribeParametersRequest
-                {
-                    ParameterFilters = [new ParameterStringFilter { Key = "Name", Option = "Equals", Values = [parameter] }],
-                    NextToken = next,
-                }, ct);
-                existing = page.Parameters?.FirstOrDefault(p => p.Name == parameter);
-                next = page.NextToken;
-            }
-            while (existing is null && !string.IsNullOrEmpty(next));
-            if (existing is not null && existing.Description != "Kept by Winche")
+            var existing = await FindAsync(client, parameter, ct);
+            if (existing is not null && existing.Description != KeptByWinche)
                 throw new SecretReferenceException("failed-precondition", $"{Title} already has a parameter {parameter} that Winche didn't make: remove or rename it there first.");
+            // A new one is made without writing over anything (one made by hand a moment ago stays); Winche's own is replaced.
             await client.PutParameterAsync(new PutParameterRequest
             {
-                Name = parameter, Value = value, Type = ParameterType.SecureString, Overwrite = true, Description = "Kept by Winche",
+                Name = parameter, Value = value, Type = ParameterType.SecureString, Overwrite = existing is not null, Description = KeptByWinche,
             }, ct);
             return parameter;
+        }
+        catch (AmazonServiceException e) when (e.ErrorCode == "ParameterAlreadyExists")
+        {
+            throw new SecretReferenceException("failed-precondition", $"{Title} already has a parameter {parameter} that Winche didn't make: remove or rename it there first.", e);
         }
         catch (AmazonServiceException e) when (AwsSecretsAccess.Invalid(e)) { throw new SecretReferenceException("invalid-argument", $"{Title} won't take it: {e.Message}", e); }
         catch (AmazonServiceException e) when (AwsSecretsAccess.Denied(e))
@@ -375,11 +397,17 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
     public async Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct)
     {
         var client = aws.ParameterStore(await aws.ProjectKeyAsync(context, ct), AwsSecretsAccess.RegionOf(locator, "ssm"));
-        try { await client.DeleteParameterAsync(new DeleteParameterRequest { Name = locator }, ct); }
+        try
+        {
+            // Only a parameter Winche made: a name alone could be anyone's (another account or region, a key changed since).
+            if (await FindAsync(client, locator, ct) is not { } there) return;
+            if (there.Description != KeptByWinche) return;   // not Winche's: left there
+            await client.DeleteParameterAsync(new DeleteParameterRequest { Name = locator }, ct);
+        }
         catch (AmazonServiceException e) when (AwsSecretsAccess.NotFound(e)) { }
         catch (AmazonServiceException e) when (AwsSecretsAccess.Denied(e))
         {
-            throw new SecretReferenceException("permission-denied", $"{Title} refused to delete {locator}: the key needs ssm:DeleteParameter there.", e);
+            throw new SecretReferenceException("permission-denied", $"{Title} refused to delete {locator}: the key needs ssm:DescribeParameters and DeleteParameter there.", e);
         }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't delete {locator}: {e.Message}", e); }
         catch (AmazonClientException e) { throw new SecretReferenceException("failed-precondition", $"{Title} can't be used: {e.Message}", e); }
