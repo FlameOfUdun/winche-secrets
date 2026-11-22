@@ -35,12 +35,12 @@ public class AwsSourceTests(AwsFixture aws) : IClassFixture<AwsFixture>
     private const string Region = "eu-west-2";
     private static readonly BasicAWSCredentials AppCredentials = new("test", "test");
 
-    private async Task<SecretStore> Start()
+    private async Task<SecretStore> Start(string? serviceUrl = null)
     {
         var db = await aws.NewDatabaseAsync();
         var services = new ServiceCollection().AddLogging();
         services.AddWincheConfig(o => { o.ConnectionString = db; o.MasterKey = "a-master-key-that-is-long-enough-1234"; });
-        services.AddWincheSecretsAws(o => { o.ServiceUrl = aws.LocalStack.GetConnectionString(); o.AppCredentials = AppCredentials; o.DefaultRegion = Region; });
+        services.AddWincheSecretsAws(o => { o.ServiceUrl = serviceUrl ?? aws.LocalStack.GetConnectionString(); o.AppCredentials = AppCredentials; o.DefaultRegion = Region; });
         var sp = services.BuildServiceProvider();
         foreach (var h in sp.GetServices<IHostedService>()) await h.StartAsync(default);
         return sp.GetRequiredService<SecretStore>();
@@ -156,4 +156,17 @@ public class AwsSourceTests(AwsFixture aws) : IClassFixture<AwsFixture>
     public async Task Credentials_AWS_doesnt_know_or_anything_unexpected_are_an_error_never_a_yes(string code) =>
         await Assert.ThrowsAsync<SecretReferenceException>(() => AwsSecretsAccess.AllowedAsync(
             () => throw new Amazon.Runtime.AmazonServiceException("x") { ErrorCode = code, StatusCode = System.Net.HttpStatusCode.BadRequest }, "AWS"));
+
+    [Fact]
+    public async Task AWS_out_of_reach_is_said_never_thrown_as_something_else()
+    {
+        var secrets = await Start("http://127.0.0.1:9");
+        var access = await secrets.AccessAsync("aws-sm", allowAppCredentials: true, fresh: true);
+        Assert.Equal((false, false), (access.Read, access.Write));
+        Assert.Contains("reached", access.Problem);
+        Assert.Equal("unavailable", (await Assert.ThrowsAsync<SecretReferenceException>(() => secrets.SetInSourceAsync("x.KEY", "aws-sm", "v", null, true))).Code);
+        await secrets.SetAsync("x.VALUE", "v", null);
+        Assert.Equal("unavailable", (await Assert.ThrowsAsync<SecretReferenceException>(() => secrets.MoveToSourceAsync("x.VALUE", "aws-ssm", null, true))).Code);
+        Assert.Equal("v", await secrets.GetAsync("x.VALUE"));   // nothing changed here
+    }
 }

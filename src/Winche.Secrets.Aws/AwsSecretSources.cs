@@ -114,6 +114,10 @@ public sealed class AwsSecretsAccess(WincheSecretsAwsOptions options)
         _ => new SecretReferenceException("unavailable", $"{title} couldn't read {locator}: {e.Message}", e),
     };
 
+    /// <summary>AWS out of reach (refused connection, no answer in time), not a cancelled request.</summary>
+    internal static bool Unreachable(Exception e, CancellationToken ct) =>
+        e is HttpRequestException or System.Net.Sockets.SocketException || (e is TaskCanceledException && !ct.IsCancellationRequested);
+
     /// <summary>AWS refused for want of permission (the key may not do this).</summary>
     internal static bool Denied(AmazonServiceException e) =>
         e.ErrorCode is "AccessDeniedException" or "AccessDenied" || e.StatusCode == HttpStatusCode.Forbidden;
@@ -184,6 +188,7 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
             return got.SecretString ?? throw new SecretReferenceException("failed-precondition", $"{Title}: {reference.Locator} holds binary data, not text.");
         }
         catch (AmazonServiceException e) { throw AwsSecretsAccess.Explain(e, Title, reference.Locator); }
+        catch (Exception e) when (AwsSecretsAccess.Unreachable(e, ct)) { throw new SecretReferenceException("unavailable", $"{Title} can't be reached: {e.Message}", e); }
     }
 
     public async Task<SecretSourceAccess> AccessAsync(string prefix, SecretSourceContext context, CancellationToken ct)
@@ -229,6 +234,7 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
         }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't keep {name}: {e.Message}", e); }
         catch (AmazonClientException e) { throw new SecretReferenceException("failed-precondition", $"{Title} can't be used: {e.Message}", e); }
+        catch (Exception e) when (AwsSecretsAccess.Unreachable(e, ct)) { throw new SecretReferenceException("unavailable", $"{Title} can't be reached: {e.Message}", e); }
     }
 
     public async Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct)
@@ -242,6 +248,7 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
         }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't delete {locator}: {e.Message}", e); }
         catch (AmazonClientException e) { throw new SecretReferenceException("failed-precondition", $"{Title} can't be used: {e.Message}", e); }
+        catch (Exception e) when (AwsSecretsAccess.Unreachable(e, ct)) { throw new SecretReferenceException("unavailable", $"{Title} can't be reached: {e.Message}", e); }
     }
 }
 
@@ -274,6 +281,7 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
             return got.Parameter.Value;
         }
         catch (AmazonServiceException e) { throw AwsSecretsAccess.Explain(e, Title, reference.Locator); }
+        catch (Exception e) when (AwsSecretsAccess.Unreachable(e, ct)) { throw new SecretReferenceException("unavailable", $"{Title} can't be reached: {e.Message}", e); }
     }
 
     public async Task<SecretSourceAccess> AccessAsync(string prefix, SecretSourceContext context, CancellationToken ct)
@@ -313,6 +321,7 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
         }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't keep {parameter}: {e.Message}", e); }
         catch (AmazonClientException e) { throw new SecretReferenceException("failed-precondition", $"{Title} can't be used: {e.Message}", e); }
+        catch (Exception e) when (AwsSecretsAccess.Unreachable(e, ct)) { throw new SecretReferenceException("unavailable", $"{Title} can't be reached: {e.Message}", e); }
     }
 
     public async Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct)
@@ -326,6 +335,7 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
         }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't delete {locator}: {e.Message}", e); }
         catch (AmazonClientException e) { throw new SecretReferenceException("failed-precondition", $"{Title} can't be used: {e.Message}", e); }
+        catch (Exception e) when (AwsSecretsAccess.Unreachable(e, ct)) { throw new SecretReferenceException("unavailable", $"{Title} can't be reached: {e.Message}", e); }
     }
 }
 
