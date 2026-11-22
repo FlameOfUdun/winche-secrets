@@ -344,10 +344,17 @@ public sealed partial class SecretStore
     /// </summary>
     public async Task<bool> DeleteAsync(string name, CancellationToken ct = default) => await DeleteAsync(name, keepInSource: false, ct);
 
-    public async Task<bool> DeleteAsync(string name, bool keepInSource, CancellationToken ct = default)
+    public async Task<bool> DeleteAsync(string name, bool keepInSource, CancellationToken ct = default) =>
+        await DeleteAsync(name, keepInSource, allowAppCredentials: true, ct);
+
+    /// <summary>
+    /// As <see cref="DeleteAsync(string, bool, CancellationToken)"/>; deleting in the source with the app's own
+    /// credentials only where <paramref name="allowAppCredentials"/> (as for setting a reference).
+    /// </summary>
+    public async Task<bool> DeleteAsync(string name, bool keepInSource, bool allowAppCredentials, CancellationToken ct = default)
     {
         if (_db is null) return false;
-        if (!keepInSource && await ManagedAsync(name, ct) is { } kept) await DeleteInSourceAsync(kept, ct);
+        if (!keepInSource && await ManagedAsync(name, ct) is { } kept) await DeleteInSourceAsync(kept, ct, allowAppCredentials);
         await using var cmd = Db.CreateCommand("DELETE FROM winche_secrets WHERE name = @name");
         cmd.Parameters.AddWithValue("name", name);
         Forget(name);

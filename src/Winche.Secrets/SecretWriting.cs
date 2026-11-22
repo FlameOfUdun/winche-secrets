@@ -48,7 +48,7 @@ public sealed partial class SecretStore
         if (viaApp && !allowAppCredentials) return SecretSourceAccess.None;
         var keyName = source.Key?.SecretName;
         var stored = keyName is null ? null : await GetStoredAsync(keyName, ct);
-        var cacheKey = $"{sourceName}|{viaApp}|{stored?.GetHashCode()}";
+        var cacheKey = $"{sourceName}|{viaApp}|{(stored is null ? "" : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(stored))))}";
         if (!fresh && _access.TryGetValue(cacheKey, out var held) && held.Until > _time.GetUtcNow()) return held.Access;
         SecretSourceAccess access;
         try
@@ -57,7 +57,7 @@ public sealed partial class SecretStore
                 : new SecretSourceAccess(true, false, false, []);   // a source that only reads
         }
         catch (SecretReferenceException e) { access = SecretSourceAccess.None with { Problem = e.Message }; }   // no region, a key AWS doesn't know, unreachable
-        _access[cacheKey] = (access, _time.GetUtcNow() + _options.AccessCheckFor);
+        if (access.Problem is null) _access[cacheKey] = (access, _time.GetUtcNow() + _options.AccessCheckFor);   // couldn't ask: ask again next time
         return access;
     }
 
@@ -97,10 +97,13 @@ public sealed partial class SecretStore
     private async Task<SecretReference?> ManagedAsync(string name, CancellationToken ct) =>
         await InfoAsync(name, ct) is { Managed: true, Reference: { } r } ? r : null;
 
-    private async Task DeleteInSourceAsync(SecretReference reference, CancellationToken ct)
+    private async Task DeleteInSourceAsync(SecretReference reference, CancellationToken ct, bool allowAppCredentials = true)
     {
         if (!_sources.TryGetValue(reference.Source, out var source) || source is not ISecretWriter writer)
             throw new SecretReferenceException("failed-precondition", $"'{reference}' is kept in a source this app can't delete from.");
+        if (!allowAppCredentials && await source.UsesAppCredentialsAsync(Context, ct))
+            throw new SecretReferenceException("permission-denied",
+                $"Deleting from {source.Title} would use this server's own credentials, which is for its admins: set the project's own key again, or remove it here only.");
         try { await writer.DeleteAsync(reference.Locator, Context, ct); }
         catch (SecretReferenceException e) when (e.Code == "permission-denied") { ForgetAccess(); throw; }
     }

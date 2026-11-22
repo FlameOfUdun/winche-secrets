@@ -67,12 +67,18 @@ var access = await secrets.AccessAsync("aws-sm", allowAppCredentials: false);   
 if (access.Write) await secrets.SetInSourceAsync("functions.secret.MAIL_KEY", "aws-sm", value, by, allowAppCredentials: false);
 ```
 
-`AccessAsync` finds what the key may do without changing anything: it asks for what isn't there (AWS checks permission
-first, so "not found" means allowed and "access denied" means not), remembered for `AccessCheckFor` (5 minutes). The
-key needs, on `arn:aws:secretsmanager:<region>:<account>:secret:winche/*`: `secretsmanager:GetSecretValue`,
-`CreateSecret`, `PutSecretValue`, `DeleteSecret`; on `arn:aws:ssm:<region>:<account>:parameter/winche/*`:
-`ssm:GetParameter`, `PutParameter`, `DeleteParameter` (and `kms:Encrypt`/`Decrypt` for the key SecureStrings use).
-`Missing` names those it lacks.
+`AccessAsync` finds what the key may do without changing anything: it asks about a name nobody has (AWS checks
+permission first, so "not found" means allowed and "access denied" means not), remembered for `AccessCheckFor` (5
+minutes; an answer AWS couldn't give isn't kept). The key needs, on `arn:aws:secretsmanager:<region>:<account>:secret:winche/*`:
+`secretsmanager:GetSecretValue`, `DescribeSecret`, `CreateSecret`, `PutSecretValue`, `RestoreSecret` (keeping one again
+within its week) and `DeleteSecret`; on `arn:aws:ssm:<region>:<account>:parameter/winche/*`: `ssm:GetParameter`,
+`PutParameter`, `DeleteParameter`, and `ssm:DescribeParameters` (on `*`). A customer-managed KMS key for SecureStrings
+also needs `kms:Encrypt`/`Decrypt`; the default `aws/ssm` key needs nothing more. `Missing` names what the key lacks.
+
+Winche writes only over what it made itself (tagged `winche=managed` in Secrets Manager, described "Kept by Winche" in
+Parameter Store): one made by hand at the same name is refused. Deleting in Parameter Store is final; Secrets Manager
+keeps a deleted secret 7 days. A host serving several projects deletes there with its own credentials only for those
+allowed them (`DeleteAsync(name, keepInSource, allowAppCredentials)`).
 
 ## 2.1.0
 

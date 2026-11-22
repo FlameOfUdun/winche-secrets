@@ -119,6 +119,23 @@ public class AwsSourceTests(AwsFixture aws) : IClassFixture<AwsFixture>
         // Removed: deleted there too (recoverable for a week).
         Assert.True(await secrets.DeleteAsync("functions.secret.MAIL"));
         await Assert.ThrowsAnyAsync<Amazon.Runtime.AmazonServiceException>(() => Sm().GetSecretValueAsync(new GetSecretValueRequest { SecretId = secrets.ManagedName("functions.secret.MAIL") }));
+        // Kept there again within the week: restored, then written.
+        await secrets.SetInSourceAsync("functions.secret.MAIL", "aws-sm", "m-3", "admin@x", allowAppCredentials: true);
+        Assert.Equal("m-3", await secrets.GetAsync("functions.secret.MAIL"));
+        // Deleting there with the app's credentials is for those allowed them.
+        Assert.Equal("permission-denied", (await Assert.ThrowsAsync<SecretReferenceException>(() =>
+            secrets.DeleteAsync("functions.secret.MAIL", keepInSource: false, allowAppCredentials: false))).Code);
+        Assert.NotNull(await secrets.InfoAsync("functions.secret.MAIL"));   // nothing removed
+        Assert.True(await secrets.DeleteAsync("functions.secret.MAIL", keepInSource: true, allowAppCredentials: false));   // here only
+
+        // A secret or parameter someone made by hand at the name Winche would use is never written over.
+        await Sm().CreateSecretAsync(new CreateSecretRequest { Name = secrets.ManagedName("functions.secret.HAND"), SecretString = "theirs" });
+        Assert.Equal("failed-precondition", (await Assert.ThrowsAsync<SecretReferenceException>(() =>
+            secrets.SetInSourceAsync("functions.secret.HAND", "aws-sm", "ours", null, true))).Code);
+        Assert.Equal("theirs", (await Sm().GetSecretValueAsync(new GetSecretValueRequest { SecretId = secrets.ManagedName("functions.secret.HAND") })).SecretString);
+        await Ssm().PutParameterAsync(new PutParameterRequest { Name = "/" + secrets.ManagedName("functions.secret.HAND"), Value = "theirs", Type = ParameterType.SecureString });
+        Assert.Equal("failed-precondition", (await Assert.ThrowsAsync<SecretReferenceException>(() =>
+            secrets.SetInSourceAsync("functions.secret.HAND", "aws-ssm", "ours", null, true))).Code);
 
         // Parameter Store, by moving a value kept here: the copy here goes.
         await secrets.SetAsync("functions.secret.TOKEN", "t-1", "admin@x");
