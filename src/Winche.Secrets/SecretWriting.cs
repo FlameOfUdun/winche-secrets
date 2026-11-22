@@ -22,15 +22,44 @@ public interface ISecretWriter
     /// </summary>
     Task<SecretSourceAccess> AccessAsync(string prefix, SecretSourceContext context, CancellationToken ct);
 
-    /// <summary>Writes <paramref name="value"/> as <paramref name="name"/> (made, or a new version): the locator to read it by.</summary>
-    Task<string> WriteAsync(string name, string value, SecretSourceContext context, CancellationToken ct);
+    /// <summary>
+    /// Writes <paramref name="value"/> as <paramref name="name"/> (made, or a new version), marked as
+    /// <paramref name="owner"/>'s (this installation of Winche): the locator to read it by. One there that isn't
+    /// <paramref name="owner"/>'s is never written over.
+    /// </summary>
+    Task<string> WriteAsync(string name, string value, string owner, SecretSourceContext context, CancellationToken ct);
 
-    /// <summary>Deletes what <paramref name="locator"/> names (gone already: fine).</summary>
-    Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct);
+    /// <summary>Deletes what <paramref name="locator"/> names if it's <paramref name="owner"/>'s (gone already, or someone else's: left).</summary>
+    Task DeleteAsync(string locator, string owner, SecretSourceContext context, CancellationToken ct);
 }
 
 public sealed partial class SecretStore
 {
+    /// <summary>
+    /// This installation's mark on what it keeps in a source: made once, kept with the secrets (so every server on one
+    /// database shares it, and a new master key keeps it), never shown. Two installations in one AWS account never
+    /// touch each other's.
+    /// </summary>
+    private const string OwnerName = SourcePrefix + "winche-installation";
+    private string? _owner;
+
+    private async Task<string> OwnerAsync(CancellationToken ct)
+    {
+        if (_owner is not null) return _owner;
+        if (await GetStoredAsync(OwnerName, ct) is { Length: > 0 } kept) return _owner = kept;
+        var made = "winche-" + Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8));
+        await using (var cmd = Db.CreateCommand("""
+            INSERT INTO winche_secrets (name, ciphertext, reference, app_credentials, managed, set_at, set_by) VALUES (@name, @c, NULL, false, false, now(), 'winche')
+            ON CONFLICT (name) DO NOTHING
+            """))
+        {
+            cmd.Parameters.AddWithValue("name", OwnerName);
+            cmd.Parameters.AddWithValue("c", Seal(_key!, OwnerName, made));
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        return _owner = await GetStoredAsync(OwnerName, ct) ?? made;   // another server's, if it was quicker
+    }
+
     private readonly ConcurrentDictionary<string, (SecretSourceAccess Access, DateTimeOffset Until)> _access = new();
 
     /// <summary>
@@ -60,6 +89,7 @@ public sealed partial class SecretStore
         var viaApp = await source.UsesAppCredentialsAsync(Context, ct);
         if (viaApp && !allowAppCredentials) return SecretSourceAccess.None;
         var cacheKey = await AccessKeyAsync(source, viaApp, ct);
+        if (fresh) _writeRefused.TryRemove(cacheKey, out _);   // asked again (a policy fixed since): the refusal is forgotten
         if (!fresh && _access.TryGetValue(cacheKey, out var held) && held.Until > _time.GetUtcNow()) return Refused(held.Access, cacheKey);
         SecretSourceAccess access;
         try
@@ -99,10 +129,10 @@ public sealed partial class SecretStore
             throw new SecretReferenceException("permission-denied", $"Keeping secrets in {source.Title} with this server's own credentials is for its admins: set the project's own key first.");
         var before = await ManagedAsync(name, ct);
         string locator;
-        try { locator = await writer.WriteAsync(ManagedName(name), value, Context, ct); }
+        try { locator = await writer.WriteAsync(ManagedName(name), value, await OwnerAsync(ct), Context, ct); }
         catch (SecretReferenceException e) when (e.Code == "permission-denied") { ForgetAccess(); await NoteWriteRefusedAsync(source, ct); throw; }
         await SaveReferenceAsync(name, new SecretReference(sourceName, locator), viaApp, managed: true, by, ct);
-        if (before is not null && before.ToString() != new SecretReference(sourceName, locator).ToString()) await ForgetInSourceAsync(before, ct);
+        if (before is not null && before.ToString() != new SecretReference(sourceName, locator).ToString()) await ForgetInSourceAsync(before, ct, allowAppCredentials);
     }
 
     /// <summary>Moves a value kept here into <paramref name="sourceName"/> (<see cref="SetInSourceAsync"/>); the encrypted copy here goes.</summary>
@@ -134,15 +164,15 @@ public sealed partial class SecretStore
         if (await source.UsesAppCredentialsAsync(Context, ct) && (!allowAppCredentials || !kept.ViaAppCredentials))
             throw new SecretReferenceException("permission-denied",
                 $"Deleting {reference.Locator} from {source.Title} would use this server's own credentials: set the project's own key again, or remove it here only.");
-        try { await writer.DeleteAsync(reference.Locator, Context, ct); }
+        try { await writer.DeleteAsync(reference.Locator, await OwnerAsync(ct), Context, ct); }
         catch (SecretReferenceException e) when (e.Code == "permission-denied") { ForgetAccess(); throw; }
     }
 
     /// <summary>A copy Winche kept in a source and no longer uses: deleted there if it can be (it's no longer read either way).</summary>
-    private async Task ForgetInSourceAsync(Kept? kept, CancellationToken ct)
+    private async Task ForgetInSourceAsync(Kept? kept, CancellationToken ct, bool allowAppCredentials)
     {
         if (kept is null) return;
-        try { await DeleteInSourceAsync(kept, ct); }
+        try { await DeleteInSourceAsync(kept, ct, allowAppCredentials); }
         catch (SecretReferenceException) { }
     }
 

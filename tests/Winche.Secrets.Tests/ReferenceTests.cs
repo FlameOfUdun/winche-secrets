@@ -182,9 +182,9 @@ public sealed class RefusingSource : ISecretSource, ISecretWriter
     public Task<string> ReadAsync(SecretReference reference, SecretSourceContext context, CancellationToken ct) => Task.FromResult("v");
     public Task<SecretSourceAccess> AccessAsync(string prefix, SecretSourceContext context, CancellationToken ct) =>
         Task.FromResult(new SecretSourceAccess(true, true, true, []));
-    public Task<string> WriteAsync(string name, string value, SecretSourceContext context, CancellationToken ct) =>
+    public Task<string> WriteAsync(string name, string value, string owner, SecretSourceContext context, CancellationToken ct) =>
         throw new SecretReferenceException("permission-denied", "Refusing Vault refused it.");
-    public Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct) => Task.CompletedTask;
+    public Task DeleteAsync(string locator, string owner, SecretSourceContext context, CancellationToken ct) => Task.CompletedTask;
 }
 
 [Collection("postgres")]
@@ -201,8 +201,9 @@ public class RefusedWriteTests(PostgresFixture pg)
         var store = sp.GetRequiredService<SecretStore>();
         Assert.True((await store.AccessAsync("refusing", allowAppCredentials: true)).Write);
         await Assert.ThrowsAsync<SecretReferenceException>(() => store.SetInSourceAsync("x.KEY", "refusing", "v", null, allowAppCredentials: true));
-        var after = await store.AccessAsync("refusing", allowAppCredentials: true, fresh: true);
+        var after = await store.AccessAsync("refusing", allowAppCredentials: true);
         Assert.False(after.Write);   // the check still says yes; the refusal wins
         Assert.True(after.Read);
+        Assert.True((await store.AccessAsync("refusing", allowAppCredentials: true, fresh: true)).Write);   // "Check again" (a policy fixed): asked afresh
     }
 }

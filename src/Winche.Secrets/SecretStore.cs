@@ -89,7 +89,14 @@ public sealed partial class SecretStore
     private NpgsqlDataSource Db => _db ?? throw new InvalidOperationException(NoDatabase);
 
     /// <summary>Keeps <paramref name="value"/> under <paramref name="name"/>, encrypted (replacing a reference there).</summary>
-    public async Task SetAsync(string name, string value, string? by, CancellationToken ct = default)
+    public Task SetAsync(string name, string value, string? by, CancellationToken ct = default) =>
+        SetAsync(name, value, by, allowAppCredentials: true, ct);
+
+    /// <summary>
+    /// As <see cref="SetAsync(string, string, string?, CancellationToken)"/>; a copy Winche kept in AWS is deleted with
+    /// the app's own credentials only where <paramref name="allowAppCredentials"/>.
+    /// </summary>
+    public async Task SetAsync(string name, string value, string? by, bool allowAppCredentials, CancellationToken ct = default)
     {
         var before = await ManagedAsync(name, ct);
         var key = _key ?? throw new InvalidOperationException(_db is null ? NoDatabase : "Secrets need a master key: set WincheConfigOptions.MasterKey (Winche.Core; 32+ characters, from configuration).");
@@ -104,7 +111,7 @@ public sealed partial class SecretStore
         cmd.Parameters.AddWithValue("by", (object?)by ?? DBNull.Value);
         await cmd.ExecuteNonQueryAsync(ct);
         Forget(name);
-        await ForgetInSourceAsync(before, ct);   // kept here now: the copy Winche kept in AWS goes
+        await ForgetInSourceAsync(before, ct, allowAppCredentials);   // kept here now: the copy Winche kept in AWS goes
     }
 
     /// <summary>
@@ -121,7 +128,9 @@ public sealed partial class SecretStore
         var viaApp = await CheckAsync(reference, allowAppCredentials, ct);
         var before = await ManagedAsync(name, ct);
         await SaveReferenceAsync(name, reference, viaApp, managed: false, by, ct);
-        if (before is not null && before.ToString() != reference.ToString()) await ForgetInSourceAsync(before, ct);
+        // A reference into the same source may name the very same object another way (by name rather than ARN, a
+        // #field): its copy is never deleted then, only no longer Winche's to manage.
+        if (before is not null && before.Reference.Source != reference.Source) await ForgetInSourceAsync(before, ct, allowAppCredentials);
     }
 
     private async Task SaveReferenceAsync(string name, SecretReference reference, bool viaApp, bool managed, string? by, CancellationToken ct)
@@ -146,7 +155,7 @@ public sealed partial class SecretStore
     public Task SetFromAsync(string name, string? value, string? reference, string? by, bool allowAppCredentials, CancellationToken ct = default) =>
         (string.IsNullOrEmpty(value), string.IsNullOrWhiteSpace(reference)) switch
         {
-            (false, true) => SetAsync(name, value!, by, ct),
+            (false, true) => SetAsync(name, value!, by, allowAppCredentials, ct),
             (true, false) => SetReferenceAsync(name, SecretReference.Parse(reference!), by, allowAppCredentials, ct),
             (false, false) => throw new SecretReferenceException("invalid-argument", "Send a value or a reference, not both."),
             _ => throw new SecretReferenceException("invalid-argument", "Send a value or a reference."),

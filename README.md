@@ -71,14 +71,16 @@ if (access.Write) await secrets.SetInSourceAsync("functions.secret.MAIL_KEY", "a
 allowed, "access denied" means not; creating is asked with a name AWS won't take, which relies on AWS checking
 permission before the name), remembered for `AccessCheckFor` (5 minutes; an answer AWS couldn't give isn't kept). It's
 a best guess: once AWS refuses a real write with a key, writing is no longer offered for that key until it changes. The key needs, on `arn:aws:secretsmanager:<region>:<account>:secret:winche/*`:
-`secretsmanager:GetSecretValue`, `DescribeSecret`, `CreateSecret`, `PutSecretValue`, `RestoreSecret` (keeping one again
-within its week) and `DeleteSecret`; on `arn:aws:ssm:<region>:<account>:parameter/winche/*`: `ssm:GetParameter`,
+`secretsmanager:GetSecretValue`, `DescribeSecret`, `CreateSecret`, `TagResource` (Winche marks its own), `PutSecretValue`,
+`RestoreSecret` (keeping one again within its week) and `DeleteSecret`; on `arn:aws:ssm:<region>:<account>:parameter/winche/*`: `ssm:GetParameter`,
 `PutParameter`, `DeleteParameter`, and `ssm:DescribeParameters` (on `*`). A customer-managed KMS key for SecureStrings
 also needs `kms:Encrypt`/`Decrypt`; the default `aws/ssm` key needs nothing more. `Missing` names what the key lacks.
 
-Winche writes over and deletes only what it made itself (tagged `winche=managed` in Secrets Manager, described "Kept by
-Winche" in Parameter Store): one made by hand at the same name is refused when writing and left alone when removing,
-even if the key now points at another account or region. Deleting in Parameter Store is final; Secrets Manager
+Winche writes over and deletes only what this installation made itself (tagged `winche=<installation>` in Secrets
+Manager, described "Kept by Winche (<installation>)" in Parameter Store; the installation's mark is made once and kept
+with its secrets): one made by hand, or by another installation sharing the AWS account, is refused when writing and
+left alone when removing, even if the key now points at another account or region. A reference set by hand into the
+same store as a copy Winche kept never deletes that copy (it may be the same object, named another way). Deleting in Parameter Store is final; Secrets Manager
 keeps a deleted secret 7 days. A host serving several projects deletes there with its own credentials only for those
 allowed them (`DeleteAsync(name, keepInSource, allowAppCredentials)`).
 

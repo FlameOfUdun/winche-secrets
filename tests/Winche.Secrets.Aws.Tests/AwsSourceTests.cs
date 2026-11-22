@@ -145,7 +145,7 @@ public class AwsSourceTests(AwsFixture aws) : IClassFixture<AwsFixture>
         // Removing never deletes what Winche didn't make (a key pointing elsewhere since, a name someone reused): it's left.
         await secrets.SetInSourceAsync("functions.secret.LEFT", "aws-ssm", "l-1", null, true);
         var leftName = (await secrets.InfoAsync("functions.secret.LEFT"))!.Reference!.Locator;
-        await Ssm().PutParameterAsync(new PutParameterRequest { Name = leftName, Value = "someone else's", Type = ParameterType.SecureString, Overwrite = true, Description = "Theirs" });
+        await Ssm().PutParameterAsync(new PutParameterRequest { Name = leftName, Value = "someone else's", Type = ParameterType.SecureString, Overwrite = true, Description = "Kept by Winche (another-installation)" });
         Assert.True(await secrets.DeleteAsync("functions.secret.LEFT"));
         Assert.Equal("someone else's", (await Ssm().GetParameterAsync(new GetParameterRequest { Name = leftName, WithDecryption = true })).Parameter.Value);
         // One deleted in AWS already (scheduled there): removing it here still works.
@@ -210,5 +210,32 @@ public class AwsSourceTests(AwsFixture aws) : IClassFixture<AwsFixture>
         await secrets.SetAsync("x.VALUE", "v", null);
         Assert.Equal("unavailable", (await Assert.ThrowsAsync<SecretReferenceException>(() => secrets.MoveToSourceAsync("x.VALUE", "aws-ssm", null, true))).Code);
         Assert.Equal("v", await secrets.GetAsync("x.VALUE"));   // nothing changed here
+    }
+
+    [Fact]
+    public async Task Two_installations_sharing_an_AWS_account_never_touch_each_others_secrets()
+    {
+        var staging = await Start();
+        var prod = await Start();   // its own database: another installation, the same prefix
+        await prod.SetInSourceAsync("functions.secret.SHARED", "aws-sm", "prod-value", null, true);
+        await prod.SetInSourceAsync("functions.secret.SHARED_P", "aws-ssm", "prod-param", null, true);
+        Assert.Equal("failed-precondition", (await Assert.ThrowsAsync<SecretReferenceException>(() =>
+            staging.SetInSourceAsync("functions.secret.SHARED", "aws-sm", "staging-value", null, true))).Code);
+        Assert.Equal("failed-precondition", (await Assert.ThrowsAsync<SecretReferenceException>(() =>
+            staging.SetInSourceAsync("functions.secret.SHARED_P", "aws-ssm", "staging-param", null, true))).Code);
+        Assert.Equal("prod-value", await prod.GetAsync("functions.secret.SHARED"));
+        Assert.Equal("prod-param", await prod.GetAsync("functions.secret.SHARED_P"));
+    }
+
+    [Fact]
+    public async Task A_reference_into_the_same_store_never_deletes_the_copy_it_may_name()
+    {
+        var secrets = await Start();
+        await secrets.SetInSourceAsync("functions.secret.SAME", "aws-ssm", "s-1", null, true);
+        var parameter = (await secrets.InfoAsync("functions.secret.SAME"))!.Reference!.Locator;
+        // The same parameter, set by hand as a reference: it stays, read through the reference, no longer Winche's to manage.
+        await secrets.SetReferenceAsync("functions.secret.SAME", SecretReference.Parse("aws-ssm:" + parameter), null, allowAppCredentials: true);
+        Assert.Equal("s-1", await secrets.GetAsync("functions.secret.SAME"));
+        Assert.False((await secrets.InfoAsync("functions.secret.SAME"))!.Managed);
     }
 }

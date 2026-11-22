@@ -212,17 +212,23 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
         var delete = await AwsSecretsAccess.AllowedAsync(() => client.DeleteSecretAsync(new DeleteSecretRequest { SecretId = probe, RecoveryWindowInDays = RecoveryDays }, ct), Title, ct);
         var describe = await AwsSecretsAccess.AllowedAsync(() => client.DescribeSecretAsync(new DescribeSecretRequest { SecretId = probe }, ct), Title, ct);
         var restore = await AwsSecretsAccess.AllowedAsync(() => client.RestoreSecretAsync(new RestoreSecretRequest { SecretId = probe }, ct), Title, ct);
+        // Creating with its tag (how Winche marks its own) needs TagResource too.
+        var tag = await AwsSecretsAccess.AllowedAsync(() => client.TagResourceAsync(new TagResourceRequest
+        {
+            SecretId = probe, Tags = [new Amazon.SecretsManager.Model.Tag { Key = "winche", Value = "check" }],
+        }, ct), Title, ct);
         var missing = new List<string>();
         if (!read) missing.Add("secretsmanager:GetSecretValue");
         if (!describe) missing.Add("secretsmanager:DescribeSecret");
         if (!create) missing.Add("secretsmanager:CreateSecret");
         if (!put) missing.Add("secretsmanager:PutSecretValue");
         if (!restore) missing.Add("secretsmanager:RestoreSecret");
+        if (!tag) missing.Add("secretsmanager:TagResource");
         if (!delete) missing.Add("secretsmanager:DeleteSecret");
-        return new SecretSourceAccess(read, create && put && describe && restore, delete, missing);
+        return new SecretSourceAccess(read, create && put && describe && restore && tag, delete && describe, missing);
     }
 
-    public async Task<string> WriteAsync(string name, string value, SecretSourceContext context, CancellationToken ct)
+    public async Task<string> WriteAsync(string name, string value, string owner, SecretSourceContext context, CancellationToken ct)
     {
         var client = aws.SecretsManager(await aws.ProjectKeyAsync(context, ct), null);
         try
@@ -237,7 +243,7 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
                     return (await client.CreateSecretAsync(new CreateSecretRequest
                     {
                         Name = name, SecretString = value, Description = "Kept by Winche",
-                        Tags = [new Amazon.SecretsManager.Model.Tag { Key = "winche", Value = "managed" }],
+                        Tags = [new Amazon.SecretsManager.Model.Tag { Key = "winche", Value = owner }],
                     }, ct)).ARN;
                 }
                 // Made a moment ago by another write of the same secret: written over below, as Winche's.
@@ -247,7 +253,7 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
                 }
             }
             // Only a secret Winche made is written over: one made by hand is someone else's.
-            if (there.Tags?.Any(t => t.Key == "winche" && t.Value == "managed") != true)
+            if (there.Tags?.Any(t => t.Key == "winche" && t.Value == owner) != true)
                 throw new SecretReferenceException("failed-precondition", $"{Title} already has a secret {name} that Winche didn't make: remove or rename it there first.");
             // Removed by Winche earlier and still in its recovery window: restored, then written.
             if (there.DeletedDate is not null) await client.RestoreSecretAsync(new RestoreSecretRequest { SecretId = there.ARN }, ct);
@@ -255,7 +261,7 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
         }
         catch (AmazonServiceException e) when (AwsSecretsAccess.Denied(e))
         {
-            throw new SecretReferenceException("permission-denied", $"{Title} refused to keep {name}: the key needs secretsmanager:DescribeSecret, CreateSecret, PutSecretValue and RestoreSecret there.", e);
+            throw new SecretReferenceException("permission-denied", $"{Title} refused to keep {name}: the key needs secretsmanager:DescribeSecret, CreateSecret, TagResource, PutSecretValue and RestoreSecret there.", e);
         }
         catch (AmazonServiceException e) when (AwsSecretsAccess.Invalid(e)) { throw new SecretReferenceException("invalid-argument", $"{Title} won't take it: {e.Message}", e); }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't keep {name}: {e.Message}", e); }
@@ -263,7 +269,7 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
         catch (Exception e) when (AwsSecretsAccess.Unreachable(e, ct)) { throw new SecretReferenceException("unavailable", $"{Title} can't be reached: {e.Message}", e); }
     }
 
-    public async Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct)
+    public async Task DeleteAsync(string locator, string owner, SecretSourceContext context, CancellationToken ct)
     {
         var client = aws.SecretsManager(await aws.ProjectKeyAsync(context, ct), AwsSecretsAccess.RegionOf(locator, "secretsmanager"));
         try
@@ -271,7 +277,7 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
             // Only a secret Winche made, and not one already on its way out.
             var there = await client.DescribeSecretAsync(new DescribeSecretRequest { SecretId = locator }, ct);
             if (there.DeletedDate is not null) return;
-            if (there.Tags?.Any(t => t.Key == "winche" && t.Value == "managed") != true) return;   // not Winche's: left there
+            if (there.Tags?.Any(t => t.Key == "winche" && t.Value == owner) != true) return;   // not Winche's: left there
             await client.DeleteSecretAsync(new DeleteSecretRequest { SecretId = there.ARN, RecoveryWindowInDays = RecoveryDays }, ct);
         }
         catch (AmazonServiceException e) when (AwsSecretsAccess.NotFound(e)) { }
@@ -290,7 +296,8 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
 public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSource, ISecretWriter
 {
     /// <summary>How Winche marks the parameters it made (their description): only those it writes over or deletes.</summary>
-    private const string KeptByWinche = "Kept by Winche";
+    /// <summary>How this installation marks the parameters it made (their description).</summary>
+    private static string KeptBy(string owner) => $"Kept by Winche ({owner})";
 
     /// <summary>A parameter by its exact name (AWS may answer in pages, even an empty first one), or null.</summary>
     private static async Task<ParameterMetadata?> FindAsync(IAmazonSimpleSystemsManagement client, string name, CancellationToken ct)
@@ -360,10 +367,10 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
         if (!describe) missing.Add("ssm:DescribeParameters");
         if (!write) missing.Add("ssm:PutParameter");
         if (!delete) missing.Add("ssm:DeleteParameter");
-        return new SecretSourceAccess(read, write && describe, delete, missing);
+        return new SecretSourceAccess(read, write && describe, delete && describe, missing);
     }
 
-    public async Task<string> WriteAsync(string name, string value, SecretSourceContext context, CancellationToken ct)
+    public async Task<string> WriteAsync(string name, string value, string owner, SecretSourceContext context, CancellationToken ct)
     {
         var client = aws.ParameterStore(await aws.ProjectKeyAsync(context, ct), null);
         var parameter = Parameter(name);
@@ -371,18 +378,18 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
         {
             // Only a parameter Winche made (its description says so) is written over: one made by hand is someone else's.
             var existing = await FindAsync(client, parameter, ct);
-            if (existing is not null && existing.Description != KeptByWinche)
+            if (existing is not null && existing.Description != KeptBy(owner))
                 throw new SecretReferenceException("failed-precondition", $"{Title} already has a parameter {parameter} that Winche didn't make: remove or rename it there first.");
             // A new one is made without writing over anything (one made by hand a moment ago stays); Winche's own is replaced.
             await client.PutParameterAsync(new PutParameterRequest
             {
-                Name = parameter, Value = value, Type = ParameterType.SecureString, Overwrite = existing is not null, Description = KeptByWinche,
+                Name = parameter, Value = value, Type = ParameterType.SecureString, Overwrite = existing is not null, Description = KeptBy(owner),
             }, ct);
             return parameter;
         }
         catch (AmazonServiceException e) when (e.ErrorCode == "ParameterAlreadyExists")
         {
-            throw new SecretReferenceException("failed-precondition", $"{Title} already has a parameter {parameter} that Winche didn't make: remove or rename it there first.", e);
+            throw new SecretReferenceException("unavailable", $"{Title}'s {parameter} was made a moment ago by another write: try again.", e);
         }
         catch (AmazonServiceException e) when (AwsSecretsAccess.Invalid(e)) { throw new SecretReferenceException("invalid-argument", $"{Title} won't take it: {e.Message}", e); }
         catch (AmazonServiceException e) when (AwsSecretsAccess.Denied(e))
@@ -394,14 +401,14 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
         catch (Exception e) when (AwsSecretsAccess.Unreachable(e, ct)) { throw new SecretReferenceException("unavailable", $"{Title} can't be reached: {e.Message}", e); }
     }
 
-    public async Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct)
+    public async Task DeleteAsync(string locator, string owner, SecretSourceContext context, CancellationToken ct)
     {
         var client = aws.ParameterStore(await aws.ProjectKeyAsync(context, ct), AwsSecretsAccess.RegionOf(locator, "ssm"));
         try
         {
             // Only a parameter Winche made: a name alone could be anyone's (another account or region, a key changed since).
             if (await FindAsync(client, locator, ct) is not { } there) return;
-            if (there.Description != KeptByWinche) return;   // not Winche's: left there
+            if (there.Description != KeptBy(owner)) return;   // not this Winche's: left there
             await client.DeleteParameterAsync(new DeleteParameterRequest { Name = locator }, ct);
         }
         catch (AmazonServiceException e) when (AwsSecretsAccess.NotFound(e)) { }
