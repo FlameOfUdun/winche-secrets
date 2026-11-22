@@ -80,6 +80,8 @@ public sealed class AwsSecretsAccess(WincheSecretsAwsOptions options)
 
     private T Config<T>(T config, string? region) where T : ClientConfig
     {
+        config.Timeout = TimeSpan.FromSeconds(10);
+        config.MaxErrorRetry = 2;
         if (options.ServiceUrl is not null) { config.ServiceURL = options.ServiceUrl; config.AuthenticationRegion = region ?? "us-east-1"; }
         else config.RegionEndpoint = RegionEndpoint.GetBySystemName(region);
         return config;
@@ -137,6 +139,12 @@ public sealed class AwsSecretsAccess(WincheSecretsAwsOptions options)
         catch (AmazonServiceException e) when (NotFound(e) || e.ErrorCode is "InvalidParameterException" or "InvalidRequestException" or "ValidationException"
             or "ParameterPatternMismatchException") { return true; }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{title} couldn't be asked: {e.Message}", e); }
+        // No credentials at all (none set, no role), or AWS out of reach: nothing can be said of the key.
+        catch (AmazonClientException e) { throw new SecretReferenceException("failed-precondition", $"{title} can't be asked: {e.Message}", e); }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or System.Net.Sockets.SocketException)
+        {
+            throw new SecretReferenceException("unavailable", $"{title} can't be reached: {e.Message}", e);
+        }
     }
 
     /// <summary>The region of an ARN (arn:aws:service:region:account:…), or null when <paramref name="locator"/> isn't one.</summary>
@@ -220,6 +228,7 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
             throw new SecretReferenceException("permission-denied", $"{Title} refused to keep {name}: the key needs secretsmanager:CreateSecret and PutSecretValue there.", e);
         }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't keep {name}: {e.Message}", e); }
+        catch (AmazonClientException e) { throw new SecretReferenceException("failed-precondition", $"{Title} can't be used: {e.Message}", e); }
     }
 
     public async Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct)
@@ -232,6 +241,7 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
             throw new SecretReferenceException("permission-denied", $"{Title} refused to delete {locator}: the key needs secretsmanager:DeleteSecret there.", e);
         }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't delete {locator}: {e.Message}", e); }
+        catch (AmazonClientException e) { throw new SecretReferenceException("failed-precondition", $"{Title} can't be used: {e.Message}", e); }
     }
 }
 
@@ -302,6 +312,7 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
             throw new SecretReferenceException("permission-denied", $"{Title} refused to keep {parameter}: the key needs ssm:PutParameter there.", e);
         }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't keep {parameter}: {e.Message}", e); }
+        catch (AmazonClientException e) { throw new SecretReferenceException("failed-precondition", $"{Title} can't be used: {e.Message}", e); }
     }
 
     public async Task DeleteAsync(string locator, SecretSourceContext context, CancellationToken ct)
@@ -314,6 +325,7 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
             throw new SecretReferenceException("permission-denied", $"{Title} refused to delete {locator}: the key needs ssm:DeleteParameter there.", e);
         }
         catch (AmazonServiceException e) { throw new SecretReferenceException("unavailable", $"{Title} couldn't delete {locator}: {e.Message}", e); }
+        catch (AmazonClientException e) { throw new SecretReferenceException("failed-precondition", $"{Title} can't be used: {e.Message}", e); }
     }
 }
 
