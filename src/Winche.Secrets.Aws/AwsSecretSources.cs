@@ -230,11 +230,21 @@ public sealed class AwsSecretsManagerSource(AwsSecretsAccess aws) : ISecretSourc
             try { there = await client.DescribeSecretAsync(new DescribeSecretRequest { SecretId = name }, ct); }
             catch (AmazonServiceException e) when (AwsSecretsAccess.NotFound(e)) { }
             if (there is null)
-                return (await client.CreateSecretAsync(new CreateSecretRequest
+            {
+                try
                 {
-                    Name = name, SecretString = value, Description = "Kept by Winche",
-                    Tags = [new Amazon.SecretsManager.Model.Tag { Key = "winche", Value = "managed" }],
-                }, ct)).ARN;
+                    return (await client.CreateSecretAsync(new CreateSecretRequest
+                    {
+                        Name = name, SecretString = value, Description = "Kept by Winche",
+                        Tags = [new Amazon.SecretsManager.Model.Tag { Key = "winche", Value = "managed" }],
+                    }, ct)).ARN;
+                }
+                // Made a moment ago by another write of the same secret: written over below, as Winche's.
+                catch (AmazonServiceException e) when (e.ErrorCode == "ResourceExistsException")
+                {
+                    there = await client.DescribeSecretAsync(new DescribeSecretRequest { SecretId = name }, ct);
+                }
+            }
             // Only a secret Winche made is written over: one made by hand is someone else's.
             if (there.Tags?.Any(t => t.Key == "winche" && t.Value == "managed") != true)
                 throw new SecretReferenceException("failed-precondition", $"{Title} already has a secret {name} that Winche didn't make: remove or rename it there first.");
@@ -330,11 +340,21 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
         try
         {
             // Only a parameter Winche made (its description says so) is written over: one made by hand is someone else's.
-            var there = await client.DescribeParametersAsync(new DescribeParametersRequest
+            // AWS may answer in pages, even an empty first one: read until it's found or there are no more.
+            ParameterMetadata? existing = null;
+            string? next = null;
+            do
             {
-                ParameterFilters = [new ParameterStringFilter { Key = "Name", Option = "Equals", Values = [parameter] }],
-            }, ct);
-            if (there.Parameters?.FirstOrDefault() is { } existing && existing.Description != "Kept by Winche")
+                var page = await client.DescribeParametersAsync(new DescribeParametersRequest
+                {
+                    ParameterFilters = [new ParameterStringFilter { Key = "Name", Option = "Equals", Values = [parameter] }],
+                    NextToken = next,
+                }, ct);
+                existing = page.Parameters?.FirstOrDefault(p => p.Name == parameter);
+                next = page.NextToken;
+            }
+            while (existing is null && !string.IsNullOrEmpty(next));
+            if (existing is not null && existing.Description != "Kept by Winche")
                 throw new SecretReferenceException("failed-precondition", $"{Title} already has a parameter {parameter} that Winche didn't make: remove or rename it there first.");
             await client.PutParameterAsync(new PutParameterRequest
             {

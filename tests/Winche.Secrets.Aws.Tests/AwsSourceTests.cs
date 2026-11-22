@@ -128,6 +128,20 @@ public class AwsSourceTests(AwsFixture aws) : IClassFixture<AwsFixture>
         Assert.NotNull(await secrets.InfoAsync("functions.secret.MAIL"));   // nothing removed
         Assert.True(await secrets.DeleteAsync("functions.secret.MAIL", keepInSource: true, allowAppCredentials: false));   // here only
 
+        // Written with the project's key, then the key removed: never deleted with the app's credentials.
+        await secrets.SetAsync(AwsProjectKey.SecretName, new AwsProjectKey("AKIAPROJECT", "project-secret", Region).ToJson(), "admin@x");
+        await secrets.SetInSourceAsync("functions.secret.OWNKEY", "aws-ssm", "o-1", "admin@x", allowAppCredentials: false);
+        Assert.False((await secrets.InfoAsync("functions.secret.OWNKEY"))!.ViaAppCredentials);
+        await secrets.DeleteAsync(AwsProjectKey.SecretName);
+        Assert.Equal("permission-denied", (await Assert.ThrowsAsync<SecretReferenceException>(() =>
+            secrets.DeleteAsync("functions.secret.OWNKEY", keepInSource: false, allowAppCredentials: true))).Code);
+        await secrets.SetAsync("functions.secret.OWNKEY", "here now", "admin@x");   // replaced here: its copy there is left, not deleted with the app's
+        Assert.Equal("o-1", (await Ssm().GetParameterAsync(new GetParameterRequest { Name = "/" + secrets.ManagedName("functions.secret.OWNKEY"), WithDecryption = true })).Parameter.Value);
+
+        // Two first writes at once: both kept (one Winche's version over the other's), never "unavailable".
+        await Task.WhenAll(secrets.SetInSourceAsync("functions.secret.RACE", "aws-sm", "r-1", null, true), secrets.SetInSourceAsync("functions.secret.RACE", "aws-sm", "r-2", null, true));
+        Assert.Contains(await secrets.GetAsync("functions.secret.RACE"), new[] { "r-1", "r-2" });
+
         // A secret or parameter someone made by hand at the name Winche would use is never written over.
         await Sm().CreateSecretAsync(new CreateSecretRequest { Name = secrets.ManagedName("functions.secret.HAND"), SecretString = "theirs" });
         Assert.Equal("failed-precondition", (await Assert.ThrowsAsync<SecretReferenceException>(() =>

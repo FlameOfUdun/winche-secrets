@@ -93,26 +93,36 @@ public sealed partial class SecretStore
         await SetInSourceAsync(name, sourceName, value, by, allowAppCredentials, ct);
     }
 
-    /// <summary>The reference of a secret Winche keeps in its source, or null.</summary>
-    private async Task<SecretReference?> ManagedAsync(string name, CancellationToken ct) =>
-        await InfoAsync(name, ct) is { Managed: true, Reference: { } r } ? r : null;
+    /// <summary>A secret Winche keeps in its source: where, and whether it was written with the app's own credentials; or null.</summary>
+    private async Task<Kept?> ManagedAsync(string name, CancellationToken ct) =>
+        await InfoAsync(name, ct) is { Managed: true, Reference: { } r } info ? new Kept(r, info.ViaAppCredentials) : null;
 
-    private async Task DeleteInSourceAsync(SecretReference reference, CancellationToken ct, bool allowAppCredentials = true)
+    private sealed record Kept(SecretReference Reference, bool ViaAppCredentials)
     {
+        public override string ToString() => Reference.ToString();
+    }
+
+    /// <summary>
+    /// Deletes a copy Winche kept. With the app's own credentials only when it was written with them, and the caller
+    /// may use them: one written with a project's key (removed since) is never deleted with the host's.
+    /// </summary>
+    private async Task DeleteInSourceAsync(Kept kept, CancellationToken ct, bool allowAppCredentials = true)
+    {
+        var reference = kept.Reference;
         if (!_sources.TryGetValue(reference.Source, out var source) || source is not ISecretWriter writer)
             throw new SecretReferenceException("failed-precondition", $"'{reference}' is kept in a source this app can't delete from.");
-        if (!allowAppCredentials && await source.UsesAppCredentialsAsync(Context, ct))
+        if (await source.UsesAppCredentialsAsync(Context, ct) && (!allowAppCredentials || !kept.ViaAppCredentials))
             throw new SecretReferenceException("permission-denied",
-                $"Deleting from {source.Title} would use this server's own credentials, which is for its admins: set the project's own key again, or remove it here only.");
+                $"Deleting {reference.Locator} from {source.Title} would use this server's own credentials: set the project's own key again, or remove it here only.");
         try { await writer.DeleteAsync(reference.Locator, Context, ct); }
         catch (SecretReferenceException e) when (e.Code == "permission-denied") { ForgetAccess(); throw; }
     }
 
     /// <summary>A copy Winche kept in a source and no longer uses: deleted there if it can be (it's no longer read either way).</summary>
-    private async Task ForgetInSourceAsync(SecretReference? reference, CancellationToken ct)
+    private async Task ForgetInSourceAsync(Kept? kept, CancellationToken ct)
     {
-        if (reference is null) return;
-        try { await DeleteInSourceAsync(reference, ct); }
+        if (kept is null) return;
+        try { await DeleteInSourceAsync(kept, ct); }
         catch (SecretReferenceException) { }
     }
 
