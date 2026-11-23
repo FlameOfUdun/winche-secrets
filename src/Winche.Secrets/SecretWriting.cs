@@ -102,8 +102,12 @@ public sealed partial class SecretStore
         return Refused(access, cacheKey);
     }
 
-    private SecretSourceAccess Refused(SecretSourceAccess access, string cacheKey) =>
-        access.Write && _writeRefused.ContainsKey(cacheKey) ? access with { Write = false, Missing = [.. access.Missing, "(a write was refused)"] } : access;
+    private SecretSourceAccess Refused(SecretSourceAccess access, string cacheKey)
+    {
+        // A key that may write but not read would keep a secret there it can't read back: never offered.
+        if (access.Write && !access.Read) access = access with { Write = false };
+        return access.Write && _writeRefused.ContainsKey(cacheKey) ? access with { Write = false, Missing = [.. access.Missing, "(a write was refused)"] } : access;
+    }
 
     private async Task NoteWriteRefusedAsync(ISecretSource source, CancellationToken ct)
     {

@@ -180,8 +180,9 @@ public sealed class RefusingSource : ISecretSource, ISecretWriter
     public string? Problem(string locator) => null;
     public Task<bool> UsesAppCredentialsAsync(SecretSourceContext context, CancellationToken ct) => Task.FromResult(true);
     public Task<string> ReadAsync(SecretReference reference, SecretSourceContext context, CancellationToken ct) => Task.FromResult("v");
+    public static bool CanRead = true;
     public Task<SecretSourceAccess> AccessAsync(string prefix, SecretSourceContext context, CancellationToken ct) =>
-        Task.FromResult(new SecretSourceAccess(true, true, true, []));
+        Task.FromResult(new SecretSourceAccess(CanRead, true, true, CanRead ? [] : ["vault:read"]));
     public Task<string> WriteAsync(string name, string value, string owner, SecretSourceContext context, CancellationToken ct) =>
         throw new SecretReferenceException("permission-denied", "Refusing Vault refused it.");
     public Task DeleteAsync(string locator, string owner, SecretSourceContext context, CancellationToken ct) => Task.CompletedTask;
@@ -190,6 +191,25 @@ public sealed class RefusingSource : ISecretSource, ISecretWriter
 [Collection("postgres")]
 public class RefusedWriteTests(PostgresFixture pg)
 {
+    [Fact]
+    public async Task A_key_that_may_write_but_not_read_is_never_offered_writing()
+    {
+        var services = new ServiceCollection().AddLogging();
+        services.AddWincheConfig(o => { o.ConnectionString = pg.NewDatabaseAsync().GetAwaiter().GetResult(); o.MasterKey = "a-master-key-that-is-long-enough-1234"; });
+        services.AddWincheSecretSource<RefusingSource>().AddWincheSecrets();
+        await using var sp = services.BuildServiceProvider();
+        foreach (var h in sp.GetServices<IHostedService>()) await h.StartAsync(default);
+        RefusingSource.CanRead = false;
+        try
+        {
+            // Moved there, a secret couldn't be read back: the project would lose it.
+            var access = await sp.GetRequiredService<SecretStore>().AccessAsync("refusing", allowAppCredentials: true, fresh: true);
+            Assert.False(access.Write);
+            Assert.Contains("vault:read", access.Missing);
+        }
+        finally { RefusingSource.CanRead = true; }
+    }
+
     [Fact]
     public async Task A_write_the_source_refuses_takes_writing_off_the_offer_until_the_key_changes()
     {
