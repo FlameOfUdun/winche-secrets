@@ -1,6 +1,10 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging;
 
 namespace Winche.Secrets;
+
+/// <summary>A copy Winche kept in a source and no longer uses, that the source refused to delete: tried again later.</summary>
+public sealed record SecretLeftover(SecretReference Reference, DateTimeOffset Since, string Error);
 
 /// <summary>What the credentials a source would use may do there: read, write (create and update) and delete.</summary>
 /// <param name="Missing">What's missing, in the source's terms (IAM actions), for the console to say.</param>
@@ -137,6 +141,69 @@ public sealed partial class SecretStore
         catch (SecretReferenceException e) when (e.Code == "permission-denied") { ForgetAccess(); await NoteWriteRefusedAsync(source, ct); throw; }
         await SaveReferenceAsync(name, new SecretReference(sourceName, locator), viaApp, managed: true, by, ct);
         if (before is not null && before.ToString() != new SecretReference(sourceName, locator).ToString()) await ForgetInSourceAsync(before, ct, allowAppCredentials);
+        // The source took a write: copies it refused to delete before may go now (the write never waits on them).
+        try { await RetryLeftoversAsync(ct); }
+        catch (Exception e) when (e is not OperationCanceledException) { Logger?.LogWarning(e, "Copies Winche left in a secret source couldn't be tried again."); }
+    }
+
+    /// <summary>Logs the copies a source refused to delete (they're named there, to delete by hand too). Set by AddWincheSecrets.</summary>
+    internal ILogger? Logger { get; set; }
+
+    /// <summary>The copies Winche kept in a source, no longer uses, and couldn't delete there yet.</summary>
+    public async Task<IReadOnlyList<SecretLeftover>> LeftoversAsync(CancellationToken ct = default)
+    {
+        var list = new List<SecretLeftover>();
+        if (_db is null) return list;
+        await using var cmd = Db.CreateCommand("SELECT reference, since, error FROM winche_secret_leftovers ORDER BY since");
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+            list.Add(new SecretLeftover(SecretReference.Parse(r.GetString(0)), new DateTimeOffset(r.GetDateTime(1), TimeSpan.Zero), r.GetString(2)));
+        return list;
+    }
+
+    /// <summary>
+    /// Tries the leftover copies again (at start, and after each write a source takes), each as its first delete was
+    /// allowed: deleted ones are forgotten, refused ones kept with why. A copy a secret uses again is never deleted.
+    /// </summary>
+    public async Task<int> RetryLeftoversAsync(CancellationToken ct = default)
+    {
+        if (_db is null) return 0;
+        var references = new List<string>();
+        await using (var cmd = Db.CreateCommand("SELECT reference FROM winche_secret_leftovers ORDER BY since"))
+        await using (var r = await cmd.ExecuteReaderAsync(ct))
+            while (await r.ReadAsync(ct)) references.Add(r.GetString(0));
+        var deleted = 0;
+        foreach (var reference in references)
+        {
+            // Claimed (taken off the list) only while no secret uses it: one in use again is forgotten, never deleted.
+            bool app, allow; DateTime since;
+            await using (var claim = Db.CreateCommand("""
+                DELETE FROM winche_secret_leftovers l WHERE reference = @r
+                RETURNING app_credentials, allow_app_credentials, since, EXISTS (SELECT 1 FROM winche_secrets s WHERE s.reference = l.reference)
+                """))
+            {
+                claim.Parameters.AddWithValue("r", reference);
+                await using var r = await claim.ExecuteReaderAsync(ct);
+                if (!await r.ReadAsync(ct) || r.GetBoolean(3)) continue;
+                (app, allow, since) = (r.GetBoolean(0), r.GetBoolean(1), r.GetDateTime(2));
+            }
+            try { await DeleteInSourceAsync(new Kept(SecretReference.Parse(reference), app), ct, allow); deleted++; }
+            catch (SecretReferenceException e)
+            {
+                // Refused again: back on the list, with why.
+                await using var back = Db.CreateCommand("""
+                    INSERT INTO winche_secret_leftovers (reference, app_credentials, allow_app_credentials, since, error) VALUES (@r, @app, @allow, @since, @e)
+                    ON CONFLICT (reference) DO NOTHING
+                    """);
+                back.Parameters.AddWithValue("r", reference);
+                back.Parameters.AddWithValue("app", app);
+                back.Parameters.AddWithValue("allow", allow);
+                back.Parameters.AddWithValue("since", since);
+                back.Parameters.AddWithValue("e", e.Message);
+                await back.ExecuteNonQueryAsync(ct);
+            }
+        }
+        return deleted;
     }
 
     /// <summary>Moves a value kept here into <paramref name="sourceName"/> (<see cref="SetInSourceAsync"/>); the encrypted copy here goes.</summary>
@@ -177,7 +244,20 @@ public sealed partial class SecretStore
     {
         if (kept is null) return;
         try { await DeleteInSourceAsync(kept, ct, allowAppCredentials); }
-        catch (SecretReferenceException) { }
+        catch (SecretReferenceException e)
+        {
+            // Remembered, and tried again later (RetryLeftoversAsync); the change it came with stands.
+            Logger?.LogWarning("Winche no longer uses {Reference}, but couldn't delete it there: {Why} It's tried again later; it can also be deleted there by hand.", kept.Reference, e.Message);
+            await using var cmd = Db.CreateCommand("""
+                INSERT INTO winche_secret_leftovers (reference, app_credentials, allow_app_credentials, since, error) VALUES (@r, @app, @allow, now(), @e)
+                ON CONFLICT (reference) DO UPDATE SET app_credentials = excluded.app_credentials, allow_app_credentials = excluded.allow_app_credentials, error = excluded.error
+                """);
+            cmd.Parameters.AddWithValue("r", kept.Reference.ToString());
+            cmd.Parameters.AddWithValue("app", kept.ViaAppCredentials);
+            cmd.Parameters.AddWithValue("allow", allowAppCredentials);
+            cmd.Parameters.AddWithValue("e", e.Message);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
     }
 
     private void ForgetAccess() => _access.Clear();

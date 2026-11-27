@@ -72,6 +72,16 @@ internal sealed class SecretsStartup(SecretStore secrets, IServiceProvider servi
         """
             ALTER TABLE winche_secrets ADD COLUMN IF NOT EXISTS managed boolean NOT NULL DEFAULT false;
         """,
+        // Copies a source refused to delete: tried again (at start, after a write there).
+        """
+            CREATE TABLE IF NOT EXISTS winche_secret_leftovers (
+              reference text PRIMARY KEY,
+              app_credentials boolean NOT NULL,
+              allow_app_credentials boolean NOT NULL,
+              since timestamptz NOT NULL,
+              error text NOT NULL
+            );
+        """,
     ];
 
     public async Task StartAsync(CancellationToken ct)
@@ -84,6 +94,13 @@ internal sealed class SecretsStartup(SecretStore secrets, IServiceProvider servi
             if (moved.Reencrypted > 0) logger.LogInformation("Re-encrypted {Count} secrets with the current master key.", moved.Reencrypted);
             if (moved.Unreadable > 0) logger.LogError("{Count} secrets can't be read with the current or any previous master key.", moved.Unreadable);
         }
+        secrets.Logger ??= logger;
+        // Copies a source refused to delete: tried again now (a start never fails over them).
+        try
+        {
+            if (await secrets.RetryLeftoversAsync(ct) is > 0 and var deleted) logger.LogInformation("Deleted {Count} copies Winche had left in a secret source.", deleted);
+        }
+        catch (Exception e) when (e is not OperationCanceledException) { logger.LogWarning(e, "Copies Winche left in a secret source couldn't be tried again."); }
     }
 
     public Task StopAsync(CancellationToken ct) => Task.CompletedTask;

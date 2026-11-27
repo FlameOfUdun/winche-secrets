@@ -147,6 +147,10 @@ public sealed partial class SecretStore
         cmd.Parameters.AddWithValue("by", (object?)by ?? DBNull.Value);
         await cmd.ExecuteNonQueryAsync(ct);
         Forget(name);
+        // In use again: no longer a leftover to delete.
+        await using var used = Db.CreateCommand("DELETE FROM winche_secret_leftovers WHERE reference = @r");
+        used.Parameters.AddWithValue("r", reference.ToString());
+        await used.ExecuteNonQueryAsync(ct);
     }
 
     /// <summary>
