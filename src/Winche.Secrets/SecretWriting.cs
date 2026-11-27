@@ -164,6 +164,17 @@ public sealed partial class SecretStore
     /// <summary>For tests: runs just before a copy written to a source is saved here (another write, a failure).</summary>
     internal Func<Task>? BeforeSave { get; set; }
 
+    /// <summary>Whether a secret uses <paramref name="reference"/>'s copy (however its source names it).</summary>
+    private async Task<bool> InUseAsync(SecretReference reference, CancellationToken ct)
+    {
+        await using var cmd = Db.CreateCommand("SELECT reference FROM winche_secrets WHERE starts_with(reference, @source)");
+        cmd.Parameters.AddWithValue("source", reference.Source + ":");
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+            if (SecretReference.Parse(r.GetString(0), out _) is { } used && SameCopy(used, reference)) return true;
+        return false;
+    }
+
     /// <summary>Whether two references are the same copy in a source (as that source names it).</summary>
     private bool SameCopy(SecretReference a, SecretReference b) =>
         a.Source == b.Source && (a.Locator == b.Locator || (_sources.GetValueOrDefault(a.Source) is ISecretWriter w && w.SameObject(a.Locator, b.Locator)));
@@ -171,6 +182,9 @@ public sealed partial class SecretStore
     /// <summary>A copy just written that can't be used: deleted there, or remembered as a leftover; never failing the caller more.</summary>
     private async Task DropWrittenAsync(Kept written, bool allowAppCredentials)
     {
+        // Another write of the same secret may have saved this very copy meanwhile: then it stays. (Not known — the
+        // database is away — it goes: nothing here pointed at it when this save was made.)
+        try { if (await InUseAsync(written.Reference, CancellationToken.None)) return; } catch { }
         try { await DeleteInSourceAsync(written, CancellationToken.None, allowAppCredentials); }
         catch (Exception e)
         {
@@ -208,18 +222,17 @@ public sealed partial class SecretStore
         var deleted = 0;
         foreach (var reference in references)
         {
-            // Claimed (taken off the list) only while no secret uses it: one in use again is forgotten, never deleted.
+            // Claimed (taken off the list), then deleted only while no secret uses it, however the source names it
+            // (a name, its ARN): one in use again is forgotten, never deleted.
             bool app, allow; DateTime since;
-            await using (var claim = Db.CreateCommand("""
-                DELETE FROM winche_secret_leftovers l WHERE reference = @r
-                RETURNING app_credentials, allow_app_credentials, since, EXISTS (SELECT 1 FROM winche_secrets s WHERE s.reference = l.reference)
-                """))
+            await using (var claim = Db.CreateCommand("DELETE FROM winche_secret_leftovers WHERE reference = @r RETURNING app_credentials, allow_app_credentials, since"))
             {
                 claim.Parameters.AddWithValue("r", reference);
                 await using var r = await claim.ExecuteReaderAsync(ct);
-                if (!await r.ReadAsync(ct) || r.GetBoolean(3)) continue;
+                if (!await r.ReadAsync(ct)) continue;
                 (app, allow, since) = (r.GetBoolean(0), r.GetBoolean(1), r.GetDateTime(2));
             }
+            if (SecretReference.Parse(reference, out _) is not { } parsed || await InUseAsync(parsed, ct)) continue;
             try { await DeleteInSourceAsync(new Kept(SecretReference.Parse(reference), app), ct, allow); deleted++; }
             catch (SecretReferenceException e)
             {

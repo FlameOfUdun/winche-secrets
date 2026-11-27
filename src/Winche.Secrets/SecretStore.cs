@@ -143,11 +143,7 @@ public sealed partial class SecretStore
             p.AddWithValue("app", viaApp);
             p.AddWithValue("managed", managed);
             p.AddWithValue("by", (object?)by ?? DBNull.Value);
-        }, ct);
-        // In use again: no longer a leftover to delete.
-        await using var used = Db.CreateCommand("DELETE FROM winche_secret_leftovers WHERE reference = @r");
-        used.Parameters.AddWithValue("r", reference.ToString());
-        await used.ExecuteNonQueryAsync(ct);
+        }, ct, saving: reference);
         return replaced;
     }
 
@@ -155,7 +151,7 @@ public sealed partial class SecretStore
     /// Saves <paramref name="name"/>'s row with <paramref name="upsert"/> (@name set), reading what it held in the same
     /// transaction, under a lock on the name: the copy Winche kept there that this replaced, or null.
     /// </summary>
-    private async Task<Kept?> ReplaceAsync(string name, string upsert, Action<NpgsqlParameterCollection> fill, CancellationToken ct)
+    private async Task<Kept?> ReplaceAsync(string name, string upsert, Action<NpgsqlParameterCollection> fill, CancellationToken ct, SecretReference? saving = null)
     {
         await using var conn = await Db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -176,6 +172,24 @@ public sealed partial class SecretStore
             save.Parameters.AddWithValue("name", name);
             fill(save.Parameters);
             await save.ExecuteNonQueryAsync(ct);
+        }
+        // A copy in use again (however the source names it): no longer a leftover to delete. In the same transaction.
+        if (saving is not null)
+        {
+            var gone = new List<string>();
+            await using (var leftovers = new NpgsqlCommand("SELECT reference FROM winche_secret_leftovers WHERE starts_with(reference, @source)", conn, tx))
+            {
+                leftovers.Parameters.AddWithValue("source", saving.Source + ":");
+                await using var r = await leftovers.ExecuteReaderAsync(ct);
+                while (await r.ReadAsync(ct))
+                    if (SecretReference.Parse(r.GetString(0), out _) is { } left && SameCopy(left, saving)) gone.Add(r.GetString(0));
+            }
+            if (gone.Count > 0)
+            {
+                await using var drop = new NpgsqlCommand("DELETE FROM winche_secret_leftovers WHERE reference = ANY(@refs)", conn, tx);
+                drop.Parameters.AddWithValue("refs", gone.ToArray());
+                await drop.ExecuteNonQueryAsync(ct);
+            }
         }
         await tx.CommitAsync(ct);
         Forget(name);

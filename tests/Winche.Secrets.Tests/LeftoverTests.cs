@@ -55,6 +55,34 @@ public sealed class OtherSource : ISecretSource, ISecretWriter
     }
 }
 
+/// <summary>A source that names a copy two ways (by name, or "arn:" + name, as Parameter Store does): one object.</summary>
+public sealed class TwoNamesSource : ISecretSource, ISecretWriter
+{
+    public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> Objects = new();
+    public static bool RefuseDeletes;
+    private static string Name_(string locator) => locator.StartsWith("arn:", StringComparison.Ordinal) ? locator[4..] : locator;
+    public string Name => "twonames";
+    public string Title => "Two Names Vault";
+    public string LocatorHint => "anything";
+    public string? Problem(string locator) => null;
+    public Task<bool> UsesAppCredentialsAsync(SecretSourceContext context, CancellationToken ct) => Task.FromResult(true);
+    public Task<string> ReadAsync(SecretReference reference, SecretSourceContext context, CancellationToken ct) => Task.FromResult(Objects[Name_(reference.Locator)]);
+    public Task<SecretSourceAccess> AccessAsync(string prefix, SecretSourceContext context, CancellationToken ct) =>
+        Task.FromResult(new SecretSourceAccess(true, true, true, []));
+    public Task<string> WriteAsync(string name, string value, string owner, SecretSourceContext context, CancellationToken ct)
+    {
+        Objects[name] = value;
+        return Task.FromResult("arn:" + name);
+    }
+    public Task DeleteAsync(string locator, string owner, SecretSourceContext context, CancellationToken ct)
+    {
+        if (RefuseDeletes) throw new SecretReferenceException("unavailable", "Two Names Vault couldn't delete it just now.");
+        Objects.TryRemove(Name_(locator), out _);
+        return Task.CompletedTask;
+    }
+    public bool SameObject(string a, string b) => Name_(a) == Name_(b);
+}
+
 [Collection("postgres")]
 public class LeftoverTests(PostgresFixture pg)
 {
@@ -62,7 +90,7 @@ public class LeftoverTests(PostgresFixture pg)
     {
         var services = new ServiceCollection().AddLogging();
         services.AddWincheConfig(o => { o.ConnectionString = db; o.MasterKey = masterKey; });
-        services.AddWincheSecretSource<StubbornSource>().AddWincheSecretSource<OtherSource>().AddWincheSecrets();
+        services.AddWincheSecretSource<StubbornSource>().AddWincheSecretSource<OtherSource>().AddWincheSecretSource<TwoNamesSource>().AddWincheSecrets();
         var sp = services.BuildServiceProvider();
         foreach (var h in sp.GetServices<IHostedService>()) await h.StartAsync(default);
         return sp;
@@ -152,5 +180,34 @@ public class LeftoverTests(PostgresFixture pg)
         await using var after = await Start(db, "another-master-key-long-enough-56789");
         var e = await Assert.ThrowsAsync<SecretReferenceException>(() => after.GetRequiredService<SecretStore>().SetInSourceAsync("b.KEY", "other", "v", null, allowAppCredentials: true));
         Assert.Equal("failed-precondition", e.Code);
+    }
+
+    [Fact]
+    public async Task A_leftover_named_one_way_is_never_deleted_when_the_copy_is_saved_again_named_the_other_way()
+    {
+        var db = await pg.NewDatabaseAsync();
+        await using var sp = await Start(db);
+        var store = sp.GetRequiredService<SecretStore>();
+        await store.SetInSourceAsync("two.KEY", "twonames", "v1", null, allowAppCredentials: true);
+        var locator = (await store.InfoAsync("two.KEY"))!.Reference!.Locator;
+        // As an earlier version saved it: by name.
+        var name = locator[4..];
+        var source = (Npgsql.NpgsqlDataSource)typeof(SecretStore).GetField("_db", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(store)!;
+        await using (var cmd = source.CreateCommand("UPDATE winche_secrets SET reference = 'twonames:' || @n WHERE name = 'two.KEY'"))
+        {
+            cmd.Parameters.AddWithValue("n", name);
+            Assert.Equal(1, await cmd.ExecuteNonQueryAsync());
+        }
+        // Kept here now; its copy couldn't be deleted just then: a leftover, by name.
+        TwoNamesSource.RefuseDeletes = true;
+        await store.SetAsync("two.KEY", "v2", null, allowAppCredentials: true);
+        TwoNamesSource.RefuseDeletes = false;
+        Assert.Single(await store.LeftoversAsync());
+        // Kept there again: the same object, saved by its other name. It's in use: never deleted as the leftover.
+        await store.SetInSourceAsync("two.KEY", "twonames", "v3", null, allowAppCredentials: true);
+        await store.RetryLeftoversAsync();
+        Assert.True(TwoNamesSource.Objects.ContainsKey(name));
+        Assert.Equal("v3", await store.GetAsync("two.KEY"));
+        Assert.Empty(await store.LeftoversAsync());
     }
 }
