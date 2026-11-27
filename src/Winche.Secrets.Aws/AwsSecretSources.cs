@@ -317,6 +317,21 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
         return null;
     }
 
+    /// <summary>A parameter's name from its name or ARN (<c>arn:aws:ssm:…:parameter/app/key</c> → <c>/app/key</c>).</summary>
+    internal static string NameOf(string locator)
+    {
+        if (AwsSecretsAccess.RegionOf(locator, "ssm") is null) return locator;
+        var at = locator.IndexOf(":parameter", StringComparison.Ordinal);
+        return at < 0 ? locator : Parameter(locator[(at + ":parameter".Length)..]);
+    }
+
+    /// <summary>
+    /// A name and an ARN with that name are one parameter (copies saved by name before ARNs were kept); two ARNs only
+    /// when they're the same.
+    /// </summary>
+    public bool SameObject(string a, string b) =>
+        a == b || ((AwsSecretsAccess.RegionOf(a, "ssm") is null || AwsSecretsAccess.RegionOf(b, "ssm") is null) && NameOf(a) == NameOf(b));
+
     /// <summary>Parameter names start with a slash: <c>/winche/my-project/MAIL_KEY</c>.</summary>
     private static string Parameter(string name) => name.StartsWith('/') ? name : "/" + name;
     public string Name => "aws-ssm";
@@ -385,7 +400,10 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
             {
                 Name = parameter, Value = value, Type = ParameterType.SecureString, Overwrite = existing is not null, Description = KeptBy(owner),
             }, ct);
-            return parameter;
+            // Kept by its ARN: its region goes with it, so it's read and deleted there even after the project's region changes.
+            if (existing?.ARN is { Length: > 0 } known) return known;
+            try { return (await client.GetParameterAsync(new GetParameterRequest { Name = parameter }, ct)).Parameter?.ARN is { Length: > 0 } arn ? arn : parameter; }
+            catch (AmazonServiceException) { return parameter; }   // written all the same: kept by name, as before
         }
         catch (AmazonServiceException e) when (e.ErrorCode == "ParameterAlreadyExists")
         {
@@ -407,9 +425,10 @@ public sealed class AwsParameterStoreSource(AwsSecretsAccess aws) : ISecretSourc
         try
         {
             // Only a parameter Winche made: a name alone could be anyone's (another account or region, a key changed since).
-            if (await FindAsync(client, locator, ct) is not { } there) return;
+            var name = NameOf(locator);
+            if (await FindAsync(client, name, ct) is not { } there) return;
             if (there.Description != KeptBy(owner)) return;   // not this Winche's: left there
-            await client.DeleteParameterAsync(new DeleteParameterRequest { Name = locator }, ct);
+            await client.DeleteParameterAsync(new DeleteParameterRequest { Name = name }, ct);
         }
         catch (AmazonServiceException e) when (AwsSecretsAccess.NotFound(e)) { }
         catch (AmazonServiceException e) when (AwsSecretsAccess.Denied(e))

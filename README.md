@@ -89,6 +89,11 @@ allowed them (`DeleteAsync(name, keepInSource, allowAppCredentials)`).
 - A copy Winche kept in a source (AWS) and no longer uses, that the source refuses to delete, is remembered
   (`winche_secret_leftovers`, added at start), logged, and deleted later: at start and after each write the source
   takes, as its first delete was allowed. One a secret uses again is never deleted. `LeftoversAsync` lists them.
+- What a save replaces is read as it saves (under a lock on the name): two writes at once, into different sources,
+  leave only the last one's copy. A copy written that couldn't then be saved here is deleted again (or remembered).
+- Parameter Store copies Winche writes are kept by their ARN, so they're read and deleted in their own region after the
+  project's region changes. Ones kept by name before are the same parameter (`ISecretWriter.SameObject`), never
+  deleted as an old copy.
 - A secret this master key can't read (another key saved it) is a `SecretReferenceException` (`failed-precondition`),
   as other secrets that can't be read are, so what reads it says so instead of failing outright.
 

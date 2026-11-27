@@ -98,19 +98,17 @@ public sealed partial class SecretStore
     /// </summary>
     public async Task SetAsync(string name, string value, string? by, bool allowAppCredentials, CancellationToken ct = default)
     {
-        var before = await ManagedAsync(name, ct);
         var key = _key ?? throw new InvalidOperationException(_db is null ? NoDatabase : "Secrets need a master key: set WincheConfigOptions.MasterKey (Winche.Core; 32+ characters, from configuration).");
         if (string.IsNullOrEmpty(value)) throw new ArgumentException("A secret can't be empty.", nameof(value));
-        await using var cmd = Db.CreateCommand("""
+        var before = await ReplaceAsync(name, """
             INSERT INTO winche_secrets (name, ciphertext, reference, app_credentials, set_at, set_by) VALUES (@name, @c, NULL, false, now(), @by)
             ON CONFLICT (name) DO UPDATE SET ciphertext = excluded.ciphertext, reference = NULL, app_credentials = false, managed = false,
               set_at = excluded.set_at, set_by = excluded.set_by
-            """);
-        cmd.Parameters.AddWithValue("name", name);
-        cmd.Parameters.AddWithValue("c", Seal(key, name, value));
-        cmd.Parameters.AddWithValue("by", (object?)by ?? DBNull.Value);
-        await cmd.ExecuteNonQueryAsync(ct);
-        Forget(name);
+            """, p =>
+        {
+            p.AddWithValue("c", Seal(key, name, value));
+            p.AddWithValue("by", (object?)by ?? DBNull.Value);
+        }, ct);
         await ForgetInSourceAsync(before, ct, allowAppCredentials);   // kept here now: the copy Winche kept in AWS goes
     }
 
@@ -126,31 +124,62 @@ public sealed partial class SecretStore
         if (name.StartsWith(SourcePrefix, StringComparison.Ordinal))
             throw new SecretReferenceException("invalid-argument", "A source's own credentials are kept here as a value, not read from elsewhere.");
         var viaApp = await CheckAsync(reference, allowAppCredentials, ct);
-        var before = await ManagedAsync(name, ct);
-        await SaveReferenceAsync(name, reference, viaApp, managed: false, by, ct);
+        var before = await SaveReferenceAsync(name, reference, viaApp, managed: false, by, ct);
         // A reference into the same source may name the very same object another way (by name rather than ARN, a
         // #field): its copy is never deleted then, only no longer Winche's to manage.
         if (before is not null && before.Reference.Source != reference.Source) await ForgetInSourceAsync(before, ct, allowAppCredentials);
     }
 
-    private async Task SaveReferenceAsync(string name, SecretReference reference, bool viaApp, bool managed, string? by, CancellationToken ct)
+    /// <summary>The copy Winche kept that this save replaced (read as it saves: another write between can't be missed), or null.</summary>
+    private async Task<Kept?> SaveReferenceAsync(string name, SecretReference reference, bool viaApp, bool managed, string? by, CancellationToken ct)
     {
-        await using var cmd = Db.CreateCommand("""
+        var replaced = await ReplaceAsync(name, """
             INSERT INTO winche_secrets (name, ciphertext, reference, app_credentials, managed, set_at, set_by) VALUES (@name, NULL, @r, @app, @managed, now(), @by)
             ON CONFLICT (name) DO UPDATE SET ciphertext = NULL, reference = excluded.reference, app_credentials = excluded.app_credentials,
               managed = excluded.managed, set_at = excluded.set_at, set_by = excluded.set_by
-            """);
-        cmd.Parameters.AddWithValue("name", name);
-        cmd.Parameters.AddWithValue("r", reference.ToString());
-        cmd.Parameters.AddWithValue("app", viaApp);
-        cmd.Parameters.AddWithValue("managed", managed);
-        cmd.Parameters.AddWithValue("by", (object?)by ?? DBNull.Value);
-        await cmd.ExecuteNonQueryAsync(ct);
-        Forget(name);
+            """, p =>
+        {
+            p.AddWithValue("r", reference.ToString());
+            p.AddWithValue("app", viaApp);
+            p.AddWithValue("managed", managed);
+            p.AddWithValue("by", (object?)by ?? DBNull.Value);
+        }, ct);
         // In use again: no longer a leftover to delete.
         await using var used = Db.CreateCommand("DELETE FROM winche_secret_leftovers WHERE reference = @r");
         used.Parameters.AddWithValue("r", reference.ToString());
         await used.ExecuteNonQueryAsync(ct);
+        return replaced;
+    }
+
+    /// <summary>
+    /// Saves <paramref name="name"/>'s row with <paramref name="upsert"/> (@name set), reading what it held in the same
+    /// transaction, under a lock on the name: the copy Winche kept there that this replaced, or null.
+    /// </summary>
+    private async Task<Kept?> ReplaceAsync(string name, string upsert, Action<NpgsqlParameterCollection> fill, CancellationToken ct)
+    {
+        await using var conn = await Db.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await using (var hold = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended('winche_secrets:' || @name, 0))", conn, tx))
+        {
+            hold.Parameters.AddWithValue("name", name);
+            await hold.ExecuteNonQueryAsync(ct);
+        }
+        Kept? old = null;
+        await using (var read = new NpgsqlCommand("SELECT reference, app_credentials, managed FROM winche_secrets WHERE name = @name", conn, tx))
+        {
+            read.Parameters.AddWithValue("name", name);
+            await using var r = await read.ExecuteReaderAsync(ct);
+            if (await r.ReadAsync(ct) && !r.IsDBNull(0) && r.GetBoolean(2)) old = new Kept(SecretReference.Parse(r.GetString(0)), r.GetBoolean(1));
+        }
+        await using (var save = new NpgsqlCommand(upsert, conn, tx))
+        {
+            save.Parameters.AddWithValue("name", name);
+            fill(save.Parameters);
+            await save.ExecuteNonQueryAsync(ct);
+        }
+        await tx.CommitAsync(ct);
+        Forget(name);
+        return old;
     }
 
     /// <summary>

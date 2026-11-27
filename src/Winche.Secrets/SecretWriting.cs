@@ -33,6 +33,9 @@ public interface ISecretWriter
     /// </summary>
     Task<string> WriteAsync(string name, string value, string owner, SecretSourceContext context, CancellationToken ct);
 
+    /// <summary>Whether two locators name the same object there (a name and its ARN): never both deleted as different copies.</summary>
+    bool SameObject(string a, string b) => a == b;
+
     /// <summary>Deletes what <paramref name="locator"/> names if it's <paramref name="owner"/>'s (gone already, or someone else's: left).</summary>
     Task DeleteAsync(string locator, string owner, SecretSourceContext context, CancellationToken ct);
 }
@@ -135,15 +138,45 @@ public sealed partial class SecretStore
         var viaApp = await source.UsesAppCredentialsAsync(Context, ct);
         if (viaApp && !allowAppCredentials)
             throw new SecretReferenceException("permission-denied", $"Keeping secrets in {source.Title} with this server's own credentials is for its admins: set the project's own key first.");
-        var before = await ManagedAsync(name, ct);
+        var seen = await ManagedAsync(name, ct);   // a hint only (what the save replaces is read as it saves)
         string locator;
         try { locator = await writer.WriteAsync(ManagedName(name), value, await OwnerAsync(ct), Context, ct); }
         catch (SecretReferenceException e) when (e.Code == "permission-denied") { ForgetAccess(); await NoteWriteRefusedAsync(source, ct); throw; }
-        await SaveReferenceAsync(name, new SecretReference(sourceName, locator), viaApp, managed: true, by, ct);
-        if (before is not null && before.ToString() != new SecretReference(sourceName, locator).ToString()) await ForgetInSourceAsync(before, ct, allowAppCredentials);
+        var written = new SecretReference(sourceName, locator);
+        Kept? before;
+        try
+        {
+            if (BeforeSave is { } hook) await hook();
+            before = await SaveReferenceAsync(name, written, viaApp, managed: true, by, ct);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // Written there, but nothing here points at it: deleted again, unless it's the very copy in use (a new version).
+            if (!(seen is not null && SameCopy(seen.Reference, written))) await DropWrittenAsync(new Kept(written, viaApp), allowAppCredentials);
+            throw;
+        }
+        if (before is not null && !SameCopy(before.Reference, written)) await ForgetInSourceAsync(before, ct, allowAppCredentials);
         // The source took a write: copies it refused to delete before may go now (the write never waits on them).
         try { await RetryLeftoversAsync(ct); }
         catch (Exception e) when (e is not OperationCanceledException) { Logger?.LogWarning(e, "Copies Winche left in a secret source couldn't be tried again."); }
+    }
+
+    /// <summary>For tests: runs just before a copy written to a source is saved here (another write, a failure).</summary>
+    internal Func<Task>? BeforeSave { get; set; }
+
+    /// <summary>Whether two references are the same copy in a source (as that source names it).</summary>
+    private bool SameCopy(SecretReference a, SecretReference b) =>
+        a.Source == b.Source && (a.Locator == b.Locator || (_sources.GetValueOrDefault(a.Source) is ISecretWriter w && w.SameObject(a.Locator, b.Locator)));
+
+    /// <summary>A copy just written that can't be used: deleted there, or remembered as a leftover; never failing the caller more.</summary>
+    private async Task DropWrittenAsync(Kept written, bool allowAppCredentials)
+    {
+        try { await DeleteInSourceAsync(written, CancellationToken.None, allowAppCredentials); }
+        catch (Exception e)
+        {
+            Logger?.LogWarning(e, "Winche wrote {Reference} but couldn't save it here, nor delete it there: delete it there by hand if it stays.", written.Reference);
+            try { await ForgetInSourceAsync(written, CancellationToken.None, allowAppCredentials); } catch { /* the database is away: logged above */ }
+        }
     }
 
     /// <summary>Logs the copies a source refused to delete (they're named there, to delete by hand too). Set by AddWincheSecrets.</summary>

@@ -35,12 +35,12 @@ public class AwsSourceTests(AwsFixture aws) : IClassFixture<AwsFixture>
     private const string Region = "eu-west-2";
     private static readonly BasicAWSCredentials AppCredentials = new("test", "test");
 
-    private async Task<SecretStore> Start(string? serviceUrl = null)
+    private async Task<SecretStore> Start(string? serviceUrl = null, string? db = null, string region = Region)
     {
-        var db = await aws.NewDatabaseAsync();
+        db ??= await aws.NewDatabaseAsync();
         var services = new ServiceCollection().AddLogging();
         services.AddWincheConfig(o => { o.ConnectionString = db; o.MasterKey = "a-master-key-that-is-long-enough-1234"; });
-        services.AddWincheSecretsAws(o => { o.ServiceUrl = serviceUrl ?? aws.LocalStack.GetConnectionString(); o.AppCredentials = AppCredentials; o.DefaultRegion = Region; });
+        services.AddWincheSecretsAws(o => { o.ServiceUrl = serviceUrl ?? aws.LocalStack.GetConnectionString(); o.AppCredentials = AppCredentials; o.DefaultRegion = region; });
         var sp = services.BuildServiceProvider();
         foreach (var h in sp.GetServices<IHostedService>()) await h.StartAsync(default);
         return sp.GetRequiredService<SecretStore>();
@@ -166,7 +166,8 @@ public class AwsSourceTests(AwsFixture aws) : IClassFixture<AwsFixture>
         await secrets.SetAsync("functions.secret.TOKEN", "t-1", "admin@x");
         await secrets.MoveToSourceAsync("functions.secret.TOKEN", "aws-ssm", "admin@x", allowAppCredentials: true);
         var moved = (await secrets.InfoAsync("functions.secret.TOKEN"))!;
-        Assert.Equal(("aws-ssm", "/" + secrets.ManagedName("functions.secret.TOKEN"), true), (moved.Reference!.Source, moved.Reference.Locator, moved.Managed));
+        Assert.Equal(("aws-ssm", true), (moved.Reference!.Source, moved.Managed));
+        Assert.Matches("^arn:aws:ssm:eu-west-2:[0-9]+:parameter/" + System.Text.RegularExpressions.Regex.Escape(secrets.ManagedName("functions.secret.TOKEN")) + "$", moved.Reference.Locator);   // kept by its ARN
         Assert.Equal("t-1", (await Ssm().GetParameterAsync(new GetParameterRequest { Name = moved.Reference.Locator, WithDecryption = true })).Parameter.Value);
         // Set back to a value here: the parameter Winche kept goes.
         await secrets.SetAsync("functions.secret.TOKEN", "t-2", "admin@x");
@@ -237,5 +238,42 @@ public class AwsSourceTests(AwsFixture aws) : IClassFixture<AwsFixture>
         await secrets.SetReferenceAsync("functions.secret.SAME", SecretReference.Parse("aws-ssm:" + parameter), null, allowAppCredentials: true);
         Assert.Equal("s-1", await secrets.GetAsync("functions.secret.SAME"));
         Assert.False((await secrets.InfoAsync("functions.secret.SAME"))!.Managed);
+    }
+
+    [Fact]
+    public async Task A_parameter_winche_kept_is_deleted_in_its_own_region_after_the_region_changes()
+    {
+        var db = await aws.NewDatabaseAsync();
+        var before = await Start(db: db);
+        await before.SetInSourceAsync("moved.KEY", "aws-ssm", "v1", null, allowAppCredentials: true);
+        var locator = (await before.InfoAsync("moved.KEY"))!.Reference!.Locator;
+        Assert.StartsWith("arn:aws:ssm:eu-west-2:", locator);   // where it is, region and all
+        var name = locator[(locator.IndexOf(":parameter", StringComparison.Ordinal) + ":parameter".Length)..];
+        Assert.Equal("v1", (await Ssm().GetParameterAsync(new GetParameterRequest { Name = name, WithDecryption = true })).Parameter.Value);
+
+        // The project's region changed since: kept here now, its copy in eu-west-2 still goes.
+        var after = await Start(db: db, region: "us-east-1");
+        Assert.Equal("v1", await after.GetAsync("moved.KEY"));   // read where it is
+        await after.SetAsync("moved.KEY", "v2", null, allowAppCredentials: true);
+        await Assert.ThrowsAsync<ParameterNotFoundException>(() => Ssm().GetParameterAsync(new GetParameterRequest { Name = name }));
+        Assert.Empty(await after.LeftoversAsync());
+    }
+
+    [Fact]
+    public async Task A_parameter_kept_by_name_before_arns_were_kept_isnt_deleted_when_the_next_write_names_it_by_arn()
+    {
+        var secrets = await Start();
+        var managed = "/" + secrets.ManagedName("old.KEY");
+        // As an earlier version left it: Winche's parameter, kept here by name.
+        await secrets.SetInSourceAsync("old.KEY", "aws-ssm", "v1", null, allowAppCredentials: true);
+        var db = (Npgsql.NpgsqlDataSource)typeof(SecretStore).GetField("_db", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(secrets)!;
+        await using (var cmd = db.CreateCommand("UPDATE winche_secrets SET reference = 'aws-ssm:' || @n WHERE name = 'old.KEY'"))
+        {
+            cmd.Parameters.AddWithValue("n", managed);
+            Assert.Equal(1, await cmd.ExecuteNonQueryAsync());
+        }
+        await secrets.SetInSourceAsync("old.KEY", "aws-ssm", "v2", null, allowAppCredentials: true);
+        Assert.Equal("v2", (await Ssm().GetParameterAsync(new GetParameterRequest { Name = managed, WithDecryption = true })).Parameter.Value);
+        Assert.Equal("v2", await secrets.GetAsync("old.KEY"));
     }
 }
