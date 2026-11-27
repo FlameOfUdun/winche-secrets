@@ -65,7 +65,7 @@ public class SecretStoreTests(PostgresFixture pg)
 
         // The new key alone can't read them.
         await using (var alone = await Start(db, newKey))
-            await Assert.ThrowsAsync<InvalidOperationException>(() => alone.GetRequiredService<SecretStore>().GetAsync("smtp.password"));
+            await Assert.ThrowsAsync<SecretReferenceException>(() => alone.GetRequiredService<SecretStore>().GetAsync("smtp.password"));
 
         // With the old one as previous: re-encrypted on start, who set them kept.
         await using (var rotating = await Start(db, newKey, oldKey))
@@ -79,6 +79,18 @@ public class SecretStoreTests(PostgresFixture pg)
         await using var after = await Start(db, newKey);
         Assert.Equal("pw-1", await after.GetRequiredService<SecretStore>().GetAsync("smtp.password"));
         Assert.Equal("pw-2", await after.GetRequiredService<SecretStore>().GetAsync("keycloak.clientSecret"));
+    }
+
+    [Fact]
+    public async Task A_secret_another_master_key_saved_is_a_reference_error_saying_so()
+    {
+        var db = await pg.NewDatabaseAsync();
+        await using (var before = await Start(db, "the-first-master-key-long-enough-1234"))
+            await before.GetRequiredService<SecretStore>().SetAsync("app.secret", "value", null);
+        await using var after = await Start(db, "another-master-key-long-enough-56789");
+        var e = await Assert.ThrowsAsync<SecretReferenceException>(() => after.GetRequiredService<SecretStore>().GetAsync("app.secret"));
+        Assert.Equal("failed-precondition", e.Code);   // the server is set up wrong (its master key)
+        Assert.Contains("master key", e.Message);
     }
 
     [Fact]
@@ -106,13 +118,13 @@ public class SecretStoreTests(PostgresFixture pg)
             // Copying one secret's ciphertext onto another name doesn't make it readable there.
             await using (var swap = new NpgsqlCommand("UPDATE winche_secrets SET ciphertext = (SELECT ciphertext FROM winche_secrets WHERE name = 'keycloak.clientSecret') WHERE name = 'smtp.password'", conn))
                 await swap.ExecuteNonQueryAsync();
-            await Assert.ThrowsAsync<InvalidOperationException>(() => secrets.GetAsync("smtp.password"));
+            await Assert.ThrowsAsync<SecretReferenceException>(() => secrets.GetAsync("smtp.password"));
             Assert.True(await secrets.DeleteAsync("smtp.password"));
         }
 
         // Another key can't read them; no key can't save them.
         await using (var wrong = await Start(db, "a-different-master-key-also-long-enough"))
-            await Assert.ThrowsAsync<InvalidOperationException>(() => wrong.GetRequiredService<SecretStore>().GetAsync("keycloak.clientSecret"));
+            await Assert.ThrowsAsync<SecretReferenceException>(() => wrong.GetRequiredService<SecretStore>().GetAsync("keycloak.clientSecret"));
         await using var none = await Start(db, null);
         Assert.False(none.GetRequiredService<SecretStore>().Available);
         await Assert.ThrowsAsync<InvalidOperationException>(() => none.GetRequiredService<SecretStore>().SetAsync("x", "y", null));

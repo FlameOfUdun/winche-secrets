@@ -195,7 +195,7 @@ public sealed partial class SecretStore
         if (Open(key, name, stored) is { } value) return value;
         foreach (var previous in _previous)
             if (Open(previous, name, stored) is { } old) return old;
-        throw new InvalidOperationException($"The secret '{name}' can't be read with this master key: was the key changed? Set the old one as a previous master key.");
+        throw new SecretReferenceException("failed-precondition", $"The secret '{name}' can't be read with this master key: was the key changed? Set the old one as a previous master key.");
     }
 
     /// <summary>

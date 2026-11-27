@@ -84,6 +84,11 @@ same store as a copy Winche kept never deletes that copy (it may be the same obj
 keeps a deleted secret 7 days. A host serving several projects deletes there with its own credentials only for those
 allowed them (`DeleteAsync(name, keepInSource, allowAppCredentials)`).
 
+## 2.1.1
+
+- A secret this master key can't read (another key saved it) is a `SecretReferenceException` (`failed-precondition`),
+  as other secrets that can't be read are, so what reads it says so instead of failing outright.
+
 ## 2.1.0
 
 - Keeping secrets in AWS (above): `ISecretWriter`, `SetInSourceAsync`, `MoveToSourceAsync`, `AccessAsync`,
